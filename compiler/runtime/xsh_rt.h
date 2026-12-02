@@ -1720,6 +1720,47 @@ static inline XStr xsh_substr(XCtx *ctx, XStr s, int64_t start, int64_t len) {
     return (XStr){dst, (uint32_t)len, 0};
 }
 
+/* Byte index of the first occurrence of sub in s at or after start, or -1. */
+static inline int64_t xsh_string_find(XStr s, XStr sub, int64_t start) {
+    if (start < 0) start = 0;
+    if ((uint64_t)start > (uint64_t)s.len) return -1;
+    if (sub.len == 0) return start;
+    if (sub.len > s.len) return -1;
+    for (uint32_t i = (uint32_t)start; i + sub.len <= s.len; i++) {
+        if (s.ptr[i] == sub.ptr[0] && memcmp(s.ptr + i, sub.ptr, sub.len) == 0) return (int64_t)i;
+    }
+    return -1;
+}
+
+/* s with every non-overlapping occurrence of old replaced by repl, left to right. */
+static inline XStr xsh_string_replace(XCtx *ctx, XStr s, XStr old, XStr repl, XLoc loc) {
+    if (old.len == 0) {
+        xsh_raise(ctx, loc, "string-replace: the text to replace must not be empty");
+    }
+    size_t cap = (size_t)s.len + 16;
+    char *buf = (char *)malloc(cap);
+    size_t pos = 0;
+    uint32_t i = 0;
+    while (i < s.len) {
+        int64_t at = xsh_string_find(s, old, i);
+        uint32_t end = at < 0 ? s.len : (uint32_t)at;
+        size_t need = pos + (end - i) + (at < 0 ? 0 : repl.len) + 1;
+        if (need > cap) {
+            cap = need * 2;
+            buf = (char *)realloc(buf, cap);
+        }
+        memcpy(buf + pos, s.ptr + i, end - i);
+        pos += end - i;
+        if (at < 0) break;
+        if (repl.len > 0) memcpy(buf + pos, repl.ptr, repl.len);
+        pos += repl.len;
+        i = end + old.len;
+    }
+    char *out = xarena_strdup(&ctx->arena, buf, pos);
+    free(buf);
+    return (XStr){out, (uint32_t)pos, 0};
+}
+
 static inline XList xsh_readline(XCtx *ctx) {
     size_t cap = 256;
     size_t len = 0;
@@ -3620,6 +3661,16 @@ static inline XVal xsh_call_named_builtin(XCtx *ctx, const char *name, int argc,
         int64_t st = xsh_val_to_int64(ctx, argv[1], loc, "substr start");
         int64_t ln = xsh_val_to_int64(ctx, argv[2], loc, "substr len");
         return xval_from_xstr(xsh_substr(ctx, s, st, ln));
+    }
+    if (strcmp(name, "string-find") == 0) {
+        if (argc != 2 && argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to string-find"));
+        int64_t st = argc == 3 ? xsh_val_to_int64(ctx, argv[2], loc, "string-find start") : 0;
+        return xval_int(xsh_string_find(xsh_val_to_xstr(ctx, argv[0]), xsh_val_to_xstr(ctx, argv[1]), st));
+    }
+    if (strcmp(name, "string-replace") == 0) {
+        if (argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to string-replace"));
+        XStr r = xsh_string_replace(ctx, xsh_val_to_xstr(ctx, argv[0]), xsh_val_to_xstr(ctx, argv[1]), xsh_val_to_xstr(ctx, argv[2]), loc);
+        return xval_from_xstr(r);
     }
     if (strcmp(name, "argv") == 0) {
         return xval_from_xlist(xsh_argv_list(ctx));

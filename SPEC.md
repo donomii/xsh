@@ -253,6 +253,12 @@ passes the matches as separate arguments.
 ### Strings
 
 - `chr n` — the Unicode character whose code point is `n`.
+- `string-find s sub [start]` — the byte index of the first `sub` in
+  `s` at or after byte `start` (default 0), or `-1`. Indexes are bytes,
+  like `substr`. An empty `sub` is found at `start`.
+- `string-replace s old new` — `s` with every non-overlapping `old`
+  replaced by `new`, scanning left to right. An empty `old` is an
+  error.
 - `trimRight s` — strip trailing whitespace.
 
 ### Filesystem and processes

@@ -81,6 +81,13 @@ pub fn xval_to_bytes(v: &XVal) -> Vec<u8> {
     }
 }
 
+/// Byte index of the first occurrence of sub in s at or after start, or -1.
+fn xsh_find_bytes(s: &[u8], sub: &[u8], start: usize) -> i64 {
+    if start > s.len() { return -1; }
+    if sub.is_empty() { return start as i64; }
+    s[start..].windows(sub.len()).position(|w| w == sub).map(|p| (p + start) as i64).unwrap_or(-1)
+}
+
 fn xsh_dict_key(k: &XVal, op: &str) -> Result<XVal, String> {
     match k {
         XVal::Str(_) | XVal::Sym(_) => Ok(k.clone()),
@@ -562,6 +569,37 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
             let avail = (b.len() as i64) - st;
             if ln > avail { ln = avail; }
             Ok(xval_str(&b[(st as usize)..((st + ln) as usize)]))
+        }
+        "string-find" => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err("Mismatched args to string-find".to_string());
+            }
+            let s = xval_to_bytes(&args[0]);
+            let sub = xval_to_bytes(&args[1]);
+            let st = if args.len() == 3 { xval_to_int(&args[2], "string-find start")?.max(0) as usize } else { 0 };
+            Ok(XVal::Int(xsh_find_bytes(&s, &sub, st)))
+        }
+        "string-replace" => {
+            let s = xval_to_bytes(&args[0]);
+            let old = xval_to_bytes(&args[1]);
+            let repl = xval_to_bytes(&args[2]);
+            if old.is_empty() {
+                return Err("string-replace: the text to replace must not be empty".to_string());
+            }
+            let mut out = Vec::with_capacity(s.len());
+            let mut i = 0usize;
+            while i < s.len() {
+                let at = xsh_find_bytes(&s, &old, i);
+                if at < 0 {
+                    out.extend_from_slice(&s[i..]);
+                    break;
+                }
+                let at = at as usize;
+                out.extend_from_slice(&s[i..at]);
+                out.extend_from_slice(&repl);
+                i = at + old.len();
+            }
+            Ok(xval_str(&out))
         }
         "trimRight" => {
             let b = xval_to_bytes(&args[0]);

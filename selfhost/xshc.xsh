@@ -479,7 +479,7 @@ func fresh_tmp {st pfx |
 }
 
 func is_named_builtin {name |
-	list_has {"+" "-" "*" "/" "+." "-." "*." "/." "gt" "lt" "gt." "lt." "eq" "nand" "puts" "put" "format" "dump" "set" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "dict" "dict-get" "dict-set" "dict-has?" "dict-del" "dict-keys" "dict-values" "dict-pairs" "split" "join" "chr" "ord" "substr" "trimRight" "glob" "files" "loadfile" "writefile" "argv" "readline" "getenv" "exec-cmd" "try-exec-cmd" "realpath" "file-exists?" "isatty?" "tty-raw-enter" "tty-raw-exit" "tty-size" "tty-read-key" "tty-write" "path-execs" "list-dirs" "mkdir-p" "pipe-exec" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "last-exit-code" "sleep" "exit" "typeof" "run" "background" "jobs" "wait" "follow" "kill" "stop" "cont" "bg" "fg"} name 0
+	list_has {"+" "-" "*" "/" "+." "-." "*." "/." "gt" "lt" "gt." "lt." "eq" "nand" "puts" "put" "format" "dump" "set" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "dict" "dict-get" "dict-set" "dict-has?" "dict-del" "dict-keys" "dict-values" "dict-pairs" "split" "join" "chr" "ord" "substr" "string-find" "string-replace" "trimRight" "glob" "files" "loadfile" "writefile" "argv" "readline" "getenv" "exec-cmd" "try-exec-cmd" "realpath" "file-exists?" "isatty?" "tty-raw-enter" "tty-raw-exit" "tty-size" "tty-read-key" "tty-write" "path-execs" "list-dirs" "mkdir-p" "pipe-exec" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "last-exit-code" "sleep" "exit" "typeof" "run" "background" "jobs" "wait" "follow" "kill" "stop" "cont" "bg" "fg"} name 0
 }
 
 func emit_expr_list {items i n env funcs cur_fn mode st acc_vars |
