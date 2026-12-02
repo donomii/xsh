@@ -46,6 +46,10 @@ def main():
             bad = text.count("FAILED")
             ok = text.count(": OK")
             print(f"{name:14} {backend:6} ok={ok} failed={bad}")
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                if line.endswith(": FAILED"):
+                    print("    " + " | ".join(lines[i:i + 3]))
             failed |= bad > 0 or ok == 0
         if len(set(results.values())) != 1:
             print(f"{name}: outputs differ between backends")

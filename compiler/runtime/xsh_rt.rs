@@ -16,8 +16,6 @@ pub enum XVal {
     Str(Rc<[u8]>),
     Sym(Rc<[u8]>),
     List(Rc<Vec<XVal>>),
-    /// Key/value pairs sorted by key bytes; keys are Str or Sym.
-    Dict(Rc<Vec<(XVal, XVal)>>),
 }
 
 pub struct XCtx {
@@ -67,58 +65,7 @@ pub fn xval_to_bytes(v: &XVal) -> Vec<u8> {
             out.push(b'}');
             out
         }
-        XVal::Dict(ps) => {
-            let mut out = b"{dict".to_vec();
-            for (k, v) in ps.iter() {
-                out.push(b' ');
-                out.extend_from_slice(&xval_to_bytes(k));
-                out.push(b' ');
-                out.extend_from_slice(&xval_to_bytes(v));
-            }
-            out.push(b'}');
-            out
-        }
     }
-}
-
-/// Byte index of the first occurrence of sub in s at or after start, or -1.
-fn xsh_find_bytes(s: &[u8], sub: &[u8], start: usize) -> i64 {
-    if start > s.len() { return -1; }
-    if sub.is_empty() { return start as i64; }
-    s[start..].windows(sub.len()).position(|w| w == sub).map(|p| (p + start) as i64).unwrap_or(-1)
-}
-
-fn xsh_dict_key(k: &XVal, op: &str) -> Result<XVal, String> {
-    match k {
-        XVal::Str(_) | XVal::Sym(_) => Ok(k.clone()),
-        XVal::Int(i) => Ok(xval_sym(i.to_string().as_bytes())),
-        XVal::Float(_) => Ok(xval_str(&xval_to_bytes(k))),
-        _ => Err(format!("{}: key must be a string, got {}", op, xsh_typeof_str(k))),
-    }
-}
-
-fn xval_to_dict(v: &XVal, op: &str) -> Result<Rc<Vec<(XVal, XVal)>>, String> {
-    match v {
-        XVal::Dict(ps) => Ok(Rc::clone(ps)),
-        _ => Err(format!("{}: expected a dict, got {}", op, xsh_typeof_str(v))),
-    }
-}
-
-/// Ok(index) when the key is present, Err(insertion index) otherwise.
-fn xsh_dict_find(ps: &[(XVal, XVal)], key: &XVal) -> Result<usize, usize> {
-    let kb = xval_to_bytes(key);
-    ps.binary_search_by(|(k, _)| xval_to_bytes(k).cmp(&kb))
-}
-
-fn xsh_dict_set(d: &XVal, k: &XVal, v: &XVal, op: &str) -> Result<XVal, String> {
-    let ps = xval_to_dict(d, op)?;
-    let key = xsh_dict_key(k, op)?;
-    let mut out = ps.as_ref().clone();
-    match xsh_dict_find(&out, &key) {
-        Ok(i) => out[i] = (key, v.clone()),
-        Err(i) => out.insert(i, (key, v.clone())),
-    }
-    Ok(XVal::Dict(Rc::new(out)))
 }
 
 pub fn xval_to_string(v: &XVal) -> String {
@@ -164,17 +111,11 @@ pub fn xsh_typeof_str(v: &XVal) -> &'static str {
         XVal::Str(_) => "string",
         XVal::Sym(_) => "symbol",
         XVal::List(_) => "list",
-        XVal::Dict(_) => "dict",
     }
 }
 
 pub fn xsh_eq_vals(a: &XVal, b: &XVal) -> bool {
     match (a, b) {
-        (XVal::Dict(da), XVal::Dict(db)) => {
-            da.len() == db.len()
-                && da.iter().zip(db.iter()).all(|((ka, va), (kb, vb))| xsh_eq_vals(ka, kb) && xsh_eq_vals(va, vb))
-        }
-        (XVal::Dict(_), _) | (_, XVal::Dict(_)) => false,
         (XVal::List(la), XVal::List(lb)) => {
             la.len() == lb.len() && la.iter().zip(lb.iter()).all(|(x, y)| xsh_eq_vals(x, y))
         }
@@ -423,7 +364,6 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
         "empty?" => {
             let e = match &args[0] {
                 XVal::List(xs) => xs.is_empty(),
-                XVal::Dict(ps) => ps.is_empty(),
                 XVal::Str(b) | XVal::Sym(b) => b.is_empty(),
                 XVal::Void => true,
                 _ => false,
@@ -433,7 +373,6 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
         "length" => {
             let n = match &args[0] {
                 XVal::List(xs) => xs.len() as i64,
-                XVal::Dict(ps) => ps.len() as i64,
                 XVal::Str(b) | XVal::Sym(b) => {
                     std::str::from_utf8(b).map(|s| s.chars().count()).unwrap_or(b.len()) as i64
                 }
@@ -474,58 +413,6 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
             }
             Ok(xval_list(xs[(s as usize)..(e as usize)].to_vec()))
         }
-        "dict" => {
-            if args.len() % 2 != 0 {
-                return Err("dict: expected key value pairs, got an odd number of arguments".to_string());
-            }
-            let mut d = XVal::Dict(Rc::new(Vec::new()));
-            for pair in args.chunks(2) {
-                let key = xsh_dict_key(&pair[0], "dict")?;
-                if xsh_dict_find(&xval_to_dict(&d, "dict")?, &key).is_ok() {
-                    return Err(format!("dict: key \"{}\" given twice", xval_to_string(&key)));
-                }
-                d = xsh_dict_set(&d, &key, &pair[1], "dict")?;
-            }
-            Ok(d)
-        }
-        "dict-get" => {
-            if args.len() != 2 && args.len() != 3 {
-                return Err("Mismatched args to dict-get".to_string());
-            }
-            let ps = xval_to_dict(&args[0], "dict-get")?;
-            let key = xsh_dict_key(&args[1], "dict-get")?;
-            match xsh_dict_find(&ps, &key) {
-                Ok(i) => Ok(ps[i].1.clone()),
-                Err(_) if args.len() == 3 => Ok(args[2].clone()),
-                Err(_) => Err(format!("dict-get: key \"{}\" not found", xval_to_string(&key))),
-            }
-        }
-        "dict-set" => xsh_dict_set(&args[0], &args[1], &args[2], "dict-set"),
-        "dict-has?" => {
-            let ps = xval_to_dict(&args[0], "dict-has?")?;
-            let key = xsh_dict_key(&args[1], "dict-has?")?;
-            Ok(XVal::Int(if xsh_dict_find(&ps, &key).is_ok() { 1 } else { 0 }))
-        }
-        "dict-del" => {
-            let ps = xval_to_dict(&args[0], "dict-del")?;
-            let key = xsh_dict_key(&args[1], "dict-del")?;
-            match xsh_dict_find(&ps, &key) {
-                Ok(i) => {
-                    let mut out = ps.as_ref().clone();
-                    out.remove(i);
-                    Ok(XVal::Dict(Rc::new(out)))
-                }
-                Err(_) => Ok(args[0].clone()),
-            }
-        }
-        "dict-keys" => Ok(xval_list(xval_to_dict(&args[0], "dict-keys")?.iter().map(|(k, _)| k.clone()).collect())),
-        "dict-values" => Ok(xval_list(xval_to_dict(&args[0], "dict-values")?.iter().map(|(_, v)| v.clone()).collect())),
-        "dict-pairs" => Ok(xval_list(
-            xval_to_dict(&args[0], "dict-pairs")?
-                .iter()
-                .map(|(k, v)| xval_list(vec![k.clone(), v.clone()]))
-                .collect(),
-        )),
         "split" => {
             let text = xval_to_bytes(&args[0]);
             let delim = xval_to_bytes(&args[1]);
@@ -570,37 +457,6 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
             if ln > avail { ln = avail; }
             Ok(xval_str(&b[(st as usize)..((st + ln) as usize)]))
         }
-        "string-find" => {
-            if args.len() != 2 && args.len() != 3 {
-                return Err("Mismatched args to string-find".to_string());
-            }
-            let s = xval_to_bytes(&args[0]);
-            let sub = xval_to_bytes(&args[1]);
-            let st = if args.len() == 3 { xval_to_int(&args[2], "string-find start")?.max(0) as usize } else { 0 };
-            Ok(XVal::Int(xsh_find_bytes(&s, &sub, st)))
-        }
-        "string-replace" => {
-            let s = xval_to_bytes(&args[0]);
-            let old = xval_to_bytes(&args[1]);
-            let repl = xval_to_bytes(&args[2]);
-            if old.is_empty() {
-                return Err("string-replace: the text to replace must not be empty".to_string());
-            }
-            let mut out = Vec::with_capacity(s.len());
-            let mut i = 0usize;
-            while i < s.len() {
-                let at = xsh_find_bytes(&s, &old, i);
-                if at < 0 {
-                    out.extend_from_slice(&s[i..]);
-                    break;
-                }
-                let at = at as usize;
-                out.extend_from_slice(&s[i..at]);
-                out.extend_from_slice(&repl);
-                i = at + old.len();
-            }
-            Ok(xval_str(&out))
-        }
         "trimRight" => {
             let b = xval_to_bytes(&args[0]);
             let mut end = b.len();
@@ -642,9 +498,6 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
             Ok(xval_str(env::var(&k).unwrap_or_default().as_bytes()))
         }
         "set" => {
-            if matches!(args[1], XVal::Dict(_)) {
-                return Err("set: value must be a string, got a dict. Variables are environment variables; keep the dict in a `with` binding.".to_string());
-            }
             let k = xval_to_string(&args[0]);
             let v = xval_to_string(&args[1]);
             env::set_var(&k, &v);

@@ -211,27 +211,37 @@ integers and symbols.
 - `map f list`, `fold f accum list`, `reverse list`, `filter pred list`
   — provided by the standard library.
 
-### Dicts
+### Dicts, strings and JSON (standard library)
 
-A dict maps string keys to values. Dicts are immutable: `dict-set` and
-`dict-del` return a new dict and leave the original unchanged. Keys are
-strings or symbols (a number key counts as its text) and are kept
-sorted by their bytes, so `dict-keys`, `dict-values`, `dict-pairs` and
-`dump` list them in that order. `typeof` returns `dict`; `length`,
-`empty?` and `eq` (structural) accept dicts. A dict cannot be assigned
-with `set`, because variables are environment variables; keep it in a
-`with` binding.
+These are written in xsh in `stdlib.xsh`. Indexes are bytes, like
+`substr`. A failing call prints its message to stderr and exits 1
+(`error message`).
 
-- `dict k v …` — construct a dict from key value pairs. An odd number
-  of arguments or a repeated key is an error.
-- `dict-get d k [default]` — the value for `k`; without a default, a
-  missing key is an error.
-- `dict-set d k v` — a dict with `k` set to `v`.
-- `dict-del d k` — a dict without `k` (unchanged if `k` is absent).
-- `dict-has? d k` — `1` if `k` is present, `0` otherwise.
-- `dict-keys d`, `dict-values d` — the keys or values as a list.
-- `dict-pairs d` — the entries as a list of `{key value}` lists, for
-  `foreach`.
+A dict is the list `{dict k1 v1 k2 v2 …}` with keys in insertion order;
+`dict-set` and `dict-del` return a new dict. `eq` and `dump` work on it
+as a list.
+
+- `dict-from {k v …}` — a dict from a flat key value list; an odd
+  number of items or a repeated key is an error. `[dict-from {}]` is
+  empty.
+- `dict? d` — `1` for a dict, `0` otherwise.
+- `dict-get d k` — the value for `k`; a missing key is an error.
+- `dict-get-or d k default` — the value for `k`, or `default`.
+- `dict-set d k v`, `dict-del d k`, `dict-has? d k`, `dict-size d`.
+- `dict-keys d`, `dict-values d`, `dict-pairs d` (a list of
+  `{key value}` lists, for `foreach`).
+- `string-bytes s` — the byte length of `s` (`length` counts
+  characters).
+- `string-find s sub`, `string-find-from s sub start` — the byte index
+  of the first `sub` (at or after `start`), or `-1`.
+- `string-replace s old new` — every non-overlapping `old` replaced by
+  `new`, left to right; an empty `old` is an error.
+- `json-encode v` — dicts become objects, lists arrays, void and the
+  word `null` become `null`, text that is a JSON number literal becomes
+  a number, other text a string.
+- `json-decode s` — objects become dicts, arrays lists, numbers keep
+  their text, `true`/`false` become `1`/`0`, `null` becomes the word
+  `null`. Errors name the byte offset.
 
 ### File selection
 
@@ -253,12 +263,6 @@ passes the matches as separate arguments.
 ### Strings
 
 - `chr n` — the Unicode character whose code point is `n`.
-- `string-find s sub [start]` — the byte index of the first `sub` in
-  `s` at or after byte `start` (default 0), or `-1`. Indexes are bytes,
-  like `substr`. An empty `sub` is found at `start`.
-- `string-replace s old new` — `s` with every non-overlapping `old`
-  replaced by `new`, scanning left to right. An empty `old` is an
-  error.
 - `trimRight s` — strip trailing whitespace.
 
 ### Filesystem and processes
