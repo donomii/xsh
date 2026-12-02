@@ -1,0 +1,13 @@
+# Built binaries
+/xsh
+/xshc
+/xsh.new
+/xshc.new
+/selfhost/xsh-self
+/selfhost/xshc-self
+/dist/
+
+# Temp / OS files
+*.o
+*.out
+.DS_Store
