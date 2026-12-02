@@ -2,7 +2,7 @@
 
 test "encode dict in insertion order" "{\"b\":\"x\",\"a\":1}" [json-encode [dict-from {b x a 1}]]
 test "encode list" "[1,2,3]" [json-encode {1 2 3}]
-test "encode nested" "{\"k\":[1,{\"z\":null}]}" [json-encode [dict-from [list k [list 1 [dict-from {z null}]]]]]
+test "encode nested" "{\"k\":[1,{\"z\":null}]}" [json-encode [dict-from [list k [list 1 [dict-from [list z [when 0 { id 0 }]]]]]]]
 test "encode number text is number" "[5,-1.5,2e3]" [json-encode {5 -1.5 2e3}]
 test "encode non-JSON number text is string" "[\"02134\",\"1.\",\"+1\"]" [json-encode [list "02134" "1." "+1"]]
 test "encode word is string" "[\"abc\"]" [json-encode {abc}]
@@ -22,7 +22,8 @@ with {d} = {[json-decode "{\"name\": \"xsh\", \"tags\": [\"a\", \"b\"], \"n\": 4
     test "decode float" 3 [json-encode [*. [dict-get d f] 2]]
     test "decode true" 1 [dict-get d t]
     test "decode false" 0 [dict-get d no]
-    test "decode null" null [dict-get d nil]
+    test "decode null" void [typeof [dict-get d nil]]
+    test "word null is a string" "\"null\"" [json-encode null]
     test "decode keys in document order" {name tags n f t no nil} [dict-keys d]
 }
 test "decode escapes" "a\"b/c" [json-decode "\"a\\\"b\\/c\""]

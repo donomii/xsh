@@ -230,9 +230,8 @@ func string-replace {s old new |
 
 /* ---------------------------------------------------------------------
    JSON. Objects are dicts, arrays are lists, numbers stay as their text,
-   true and false are 1 and 0, null is the word null. On encoding, text
-   that is a JSON number literal is written as a number, and void or the
-   word null is written as null.
+   true and false are 1 and 0, null is void. On encoding, text that is a
+   JSON number literal is written as a number, and void is written as null.
    --------------------------------------------------------------------- */
 
 func json_is_digit {c | if [eq c ""] { id 0 } else { and [gt [ord c] 47] [lt [ord c] 58] } }
@@ -295,7 +294,7 @@ func json-encode {v |
 			if [eq t "list"] {
 				join [list "[" [join [map {x | json-encode x} v] ","] "]"] ""
 			} else {
-				if [or [eq t "void"] [eq v "null"]] {
+				if [eq t "void"] {
 					return "null"
 				} else {
 					if [eq t "lambda"] {
@@ -437,7 +436,7 @@ func json_value {s i |
 			if [eq c "\""] { json_string_body s [+ p 1] {} } else {
 			if [eq [substr s p 4] "true"] { list 1 [+ p 4] } else {
 			if [eq [substr s p 5] "false"] { list 0 [+ p 5] } else {
-			if [eq [substr s p 4] "null"] { list "null" [+ p 4] } else {
+			if [eq [substr s p 4] "null"] { list [when 0 { id 0 }] [+ p 4] } else {
 			if [or [eq c "-"] [json_is_digit c]] {
 				with {e} = {[json_number_end s p]} {
 					if [lt e 0] { json_fail "bad number" p } else { list [substr s p [- e p]] e }

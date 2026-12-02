@@ -236,12 +236,12 @@ as a list.
   of the first `sub` (at or after `start`), or `-1`.
 - `string-replace s old new` — every non-overlapping `old` replaced by
   `new`, left to right; an empty `old` is an error.
-- `json-encode v` — dicts become objects, lists arrays, void and the
-  word `null` become `null`, text that is a JSON number literal becomes
-  a number, other text a string.
+- `json-encode v` — dicts become objects, lists arrays, void becomes
+  `null`, text that is a JSON number literal becomes a number, other
+  text a string.
 - `json-decode s` — objects become dicts, arrays lists, numbers keep
-  their text, `true`/`false` become `1`/`0`, `null` becomes the word
-  `null`. Errors name the byte offset.
+  their text, `true`/`false` become `1`/`0`, `null` becomes void.
+  Errors name the byte offset.
 
 ### File selection
 

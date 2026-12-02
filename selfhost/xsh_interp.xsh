@@ -785,7 +785,7 @@ func eval_stmt {items env fenv cap |
 									if [eq hv "when"] {
 										with {cr} = { [eval_expr [lindex rest 0] env fenv] } {
 											if [eq [lindex cr 0] 0] {
-												list "__silent__" [lindex cr 1]
+												list [when 0 { id 0 }] [lindex cr 1]
 											} else {
 												with {bs} = { [lindex [lindex rest 1] 1] } {
 													eval_stmts bs 0 [length bs] env [lindex cr 1] cap ""
@@ -881,8 +881,10 @@ func maybe_print_val {v |
 			puts [format_repl_val v]
 		}
 	} else {
-		if [or [eq v "__silent__"] [eq v ""]] { return "" } else {
-			puts v
+		if [eq [typeof v] "void"] { return "" } else {
+			if [or [eq v "__silent__"] [eq v ""]] { return "" } else {
+				puts v
+			}
 		}
 	}
 }
