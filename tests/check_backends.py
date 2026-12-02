@@ -18,8 +18,14 @@ def run(*argv):
     subprocess.run(argv, cwd=ROOT, check=True)
 
 
+ERRORS = {}
+
+
 def output(*argv):
-    return subprocess.run(argv, cwd=ROOT, capture_output=True, text=True).stdout
+    done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    if done.returncode != 0 or done.stderr.strip():
+        ERRORS[argv[0]] = f"exit {done.returncode}: {done.stderr.strip()[:300]}"
+    return done.stdout
 
 
 def main():
@@ -29,7 +35,8 @@ def main():
     shutil.copy2(WORK / "xshc", ROOT / "xshc")
     run("./xshc", "-o", "xsh", "selfhost/xsh_interp.xsh")
     stdlib = (ROOT / "stdlib.xsh").read_text()
-    stdlib = stdlib[: stdlib.index("prompt {")]
+    stdlib = stdlib[: stdlib.index("\nprompt {") + 1]
+    stdlib = stdlib[: stdlib.rindex("/* Default prompt:")]
     failed = False
     for test in sys.argv[1:]:
         name = pathlib.Path(test).stem
@@ -42,7 +49,9 @@ def main():
             "c": output(str(WORK / f"{name}_c")),
             "rust": output(str(WORK / f"{name}_rs")),
         }
-        for backend, text in results.items():
+        for (backend, text), binary in zip(results.items(), ("./xsh", str(WORK / f"{name}_c"), str(WORK / f"{name}_rs"))):
+            if binary in ERRORS:
+                print(f"{name:14} {backend:6} {ERRORS.pop(binary)}")
             bad = text.count("FAILED")
             ok = text.count(": OK")
             print(f"{name:14} {backend:6} ok={ok} failed={bad}")

@@ -692,7 +692,7 @@ func apply_builtin {name args fenv cap |
 	if [or [eq name "cwd"] [eq name "pwd"]] { list [cwd] fenv } else {
 	if [eq name "dirs"] { list [dirs] fenv } else {
 	if [eq name "clear"] { clear; list "__silent__" fenv } else {
-	if [eq name "now"] { list [now] fenv } else {
+	if [eq name "now"] { list [if [empty? args] { now } else { now [lindex args 0] }] fenv } else {
 	if [eq name "hostname"] { list [hostname] fenv } else {
 	if [eq name "user"] { list [user] fenv } else {
 	if [eq name "sleep"] { sleep [lindex args 0]; list "__silent__" fenv } else {
