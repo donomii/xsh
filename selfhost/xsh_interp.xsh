@@ -653,6 +653,14 @@ func apply_builtin {name args fenv cap |
 	if [eq name "lindex"] { list [lindex [lindex args 0] [lindex args 1]] fenv } else {
 	if [eq name "lset"] { list [lset [lindex args 0] [lindex args 1] [lindex args 2]] fenv } else {
 	if [eq name "lrange"] { list [lrange [lindex args 0] [lindex args 1] [lindex args 2]] fenv } else {
+	if [eq name "dict"] { list [dict_from_list [dict] args 0 [length args]] fenv } else {
+	if [eq name "dict-get"] { list [if [eq [length args] 3] { dict-get [lindex args 0] [lindex args 1] [lindex args 2] } else { dict-get [lindex args 0] [lindex args 1] }] fenv } else {
+	if [eq name "dict-set"] { list [dict-set [lindex args 0] [lindex args 1] [lindex args 2]] fenv } else {
+	if [eq name "dict-has?"] { list [dict-has? [lindex args 0] [lindex args 1]] fenv } else {
+	if [eq name "dict-del"] { list [dict-del [lindex args 0] [lindex args 1]] fenv } else {
+	if [eq name "dict-keys"] { list [dict-keys [lindex args 0]] fenv } else {
+	if [eq name "dict-values"] { list [dict-values [lindex args 0]] fenv } else {
+	if [eq name "dict-pairs"] { list [dict-pairs [lindex args 0]] fenv } else {
 	if [eq name "range"] { list [range [lindex args 0] [lindex args 1] [lindex args 2]] fenv } else {
 	if [eq name "reverse"] { list [reverse [lindex args 0]] fenv } else {
 	if [eq name "split"] { list [split [lindex args 0] [lindex args 1]] fenv } else {
@@ -675,7 +683,7 @@ func apply_builtin {name args fenv cap |
 		}
 	} else {
 	if [eq name "format"] { list [if [empty? args] { return "" } else { join args " " }] fenv } else {
-	if [eq name "dump"] { list [lindex args 0] fenv } else {
+	if [eq name "dump"] { list [dump [lindex args 0]] fenv } else {
 	if [eq name "set"] {
 		set [lindex args 0] [lindex args 1]
 		list "__silent__" fenv
@@ -736,7 +744,24 @@ func apply_builtin {name args fenv cap |
 				list "__silent__" fenv
 			}
 		}
-	}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+	}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+}
+
+/* Builds a dict from a flat key/value list, with the same errors as the dict builtin. */
+func dict_from_list {d xs i n |
+	if [eq i n] {
+		return d
+	} else {
+		if [eq [+ i 1] n] {
+			dict [lindex xs i]
+		} else {
+			if [dict-has? d [lindex xs i]] {
+				dict [lindex xs i] 0 [lindex xs i] 0
+			} else {
+				dict_from_list [dict-set d [lindex xs i] [lindex xs [+ i 1]]] xs [+ i 2] n
+			}
+		}
+	}
 }
 
 func eval_stmt {items env fenv cap |
@@ -890,7 +915,7 @@ func maybe_print_val {v |
 # === Interactive Line Editor (lined in XSH) ===
 
 func builtin_names_list {|
-	list "+" "-" "*" "/" "eq" "lt" "gt" "nand" "and" "or" "not" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "range" "reverse" "split" "join" "chr" "ord" "substr" "trimRight" "typeof" "puts" "put" "format" "dump" "set" "getenv" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "sleep" "files" "glob" "loadfile" "writefile" "file-exists?" "realpath" "isatty?" "last-exit-code" "jobs" "exit" "prompt" "type" "pipe" "map" "filter" "fold" "eval" "func" "proc" "with" "if" "when" "foreach" "seq" "help" "builtins"
+	list "+" "-" "*" "/" "eq" "lt" "gt" "nand" "and" "or" "not" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "dict" "dict-get" "dict-set" "dict-has?" "dict-del" "dict-keys" "dict-values" "dict-pairs" "range" "reverse" "split" "join" "chr" "ord" "substr" "trimRight" "typeof" "puts" "put" "format" "dump" "set" "getenv" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "sleep" "files" "glob" "loadfile" "writefile" "file-exists?" "realpath" "isatty?" "last-exit-code" "jobs" "exit" "prompt" "type" "pipe" "map" "filter" "fold" "eval" "func" "proc" "with" "if" "when" "foreach" "seq" "help" "builtins"
 }
 
 func collect_fenv_names {fenv i n acc |

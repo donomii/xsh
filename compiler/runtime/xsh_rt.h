@@ -94,7 +94,8 @@ typedef enum {
     XTAG_LIST,
     XTAG_INTLIST,
     XTAG_CLOSURE,
-    XTAG_ERROR
+    XTAG_ERROR,
+    XTAG_DICT
 } XTag;
 
 #define XVAL_FLAG_BARRIER 1
@@ -556,6 +557,17 @@ static inline XVal xval_from_xlist(XList l) {
     return v;
 }
 
+/* A dict holds len key/value pairs as 2*len XVals (k0 v0 k1 v1 ...), sorted by key bytes. */
+static inline XVal xval_from_dict(const XVal *pairs, uint32_t len) {
+    XVal v;
+    v.tag = XTAG_DICT;
+    v.flags = 0;
+    v.pad = 0;
+    v.len = len;
+    v.as.list = pairs;
+    return v;
+}
+
 static inline XVal xval_from_closure(XClosure *c) {
     XVal v;
     v.tag = XTAG_CLOSURE;
@@ -630,6 +642,8 @@ static inline const char *xsh_typeof_cstr(XVal v) {
         return "void";
     case XTAG_ERROR:
         return "error";
+    case XTAG_DICT:
+        return "dict";
     }
     return "symbol";
 }
@@ -700,6 +714,30 @@ static inline XStr xsh_val_to_xstr(XCtx *ctx, XVal v) {
                 buf = (char *)realloc(buf, cap);
             }
             if (i > 0) buf[pos++] = ' ';
+            if (es.len > 0) {
+                memcpy(buf + pos, es.ptr, es.len);
+                pos += es.len;
+            }
+        }
+        buf[pos++] = '}';
+        char *out = xarena_strdup(&ctx->arena, buf, pos);
+        free(buf);
+        return (XStr){out, (uint32_t)pos, 0};
+    }
+    case XTAG_DICT: {
+        size_t cap = 32;
+        char *buf = (char *)malloc(cap);
+        size_t pos = 0;
+        memcpy(buf, "{dict", 5);
+        pos = 5;
+        for (uint32_t i = 0; i < 2 * v.len; i++) {
+            XStr es = xsh_val_to_xstr(ctx, v.as.list[i]);
+            size_t need = pos + es.len + 4;
+            if (need > cap) {
+                cap = need * 2;
+                buf = (char *)realloc(buf, cap);
+            }
+            buf[pos++] = ' ';
             if (es.len > 0) {
                 memcpy(buf + pos, es.ptr, es.len);
                 pos += es.len;
@@ -889,6 +927,15 @@ static inline XVal xarena_deep_copy_val(XArena *dst, XVal v) {
         r.as.list = items;
         return r;
     }
+    case XTAG_DICT: {
+        XVal * restrict items = (XVal *)xarena_alloc(dst, (size_t)(2 * v.len) * sizeof(XVal));
+        for (uint32_t i = 0; i < 2 * v.len; i++) {
+            items[i] = xarena_deep_copy_val(dst, v.as.list[i]);
+        }
+        XVal r = v;
+        r.as.list = items;
+        return r;
+    }
     case XTAG_CLOSURE: {
         if (!v.as.clos) return v;
         XClosure * restrict nc = (XClosure *)xarena_alloc(dst, sizeof(XClosure));
@@ -1050,6 +1097,13 @@ static inline XClosure *xarena_finish_clos(XCtx * restrict ctx, XArena * restric
  * ========================================================================= */
 
 static inline bool xsh_vals_equal(XCtx *ctx, XVal a, XVal b) {
+    if (a.tag == XTAG_DICT || b.tag == XTAG_DICT) {
+        if (a.tag != b.tag || a.len != b.len) return false;
+        for (uint32_t i = 0; i < 2 * a.len; i++) {
+            if (!xsh_vals_equal(ctx, a.as.list[i], b.as.list[i])) return false;
+        }
+        return true;
+    }
     bool al = (a.tag == XTAG_LIST || a.tag == XTAG_INTLIST);
     bool bl = (b.tag == XTAG_LIST || b.tag == XTAG_INTLIST);
     if (al != bl) return false;
@@ -1085,6 +1139,7 @@ static inline int64_t xsh_length(XCtx *ctx, XVal v, XLoc loc) {
     switch (v.tag) {
     case XTAG_LIST:
     case XTAG_INTLIST:
+    case XTAG_DICT:
         return (int64_t)v.len;
     case XTAG_STR:
     case XTAG_SYM:
@@ -1095,7 +1150,7 @@ static inline int64_t xsh_length(XCtx *ctx, XVal v, XLoc loc) {
         return xsh_utf8_rune_count(s.ptr, s.len);
     }
     default:
-        xsh_raise(ctx, loc, "length: expected a list or string, got %s", xsh_typeof_cstr(v));
+        xsh_raise(ctx, loc, "length: expected a list, dict or string, got %s", xsh_typeof_cstr(v));
     }
 }
 
@@ -1103,6 +1158,7 @@ static inline int64_t xsh_empty(XCtx *ctx, XVal v, XLoc loc) {
     switch (v.tag) {
     case XTAG_LIST:
     case XTAG_INTLIST:
+    case XTAG_DICT:
         return v.len == 0 ? 1 : 0;
     case XTAG_STR:
     case XTAG_SYM:
@@ -1111,7 +1167,7 @@ static inline int64_t xsh_empty(XCtx *ctx, XVal v, XLoc loc) {
     case XTAG_FLOAT:
         return 0;
     default:
-        xsh_raise(ctx, loc, "empty?: expected a list or string, got %s", xsh_typeof_cstr(v));
+        xsh_raise(ctx, loc, "empty?: expected a list, dict or string, got %s", xsh_typeof_cstr(v));
     }
 }
 
@@ -1159,6 +1215,122 @@ static inline XVal xsh_lset(XCtx * restrict ctx, XVal list, XVal idx_val, XVal d
     if (xl.len > 0) memcpy(items, xl.items, (size_t)xl.len * sizeof(XVal));
     items[pos] = data;
     return xval_from_xlist((XList){items, xl.len});
+}
+
+/* Dicts: keys are strings or symbols (numbers count as their text), compared as bytes. */
+static inline XStr xsh_dict_key(XCtx *ctx, XVal k, XLoc loc, const char *op) {
+    switch (k.tag) {
+    case XTAG_STR:
+    case XTAG_SYM:
+    case XTAG_INT:
+    case XTAG_FLOAT:
+        return xsh_val_to_xstr(ctx, k);
+    default:
+        xsh_raise(ctx, loc, "%s: key must be a string, got %s", op, xsh_typeof_cstr(k));
+    }
+}
+
+static inline int xsh_dict_cmp(XStr a, XStr b) {
+    uint32_t n = a.len < b.len ? a.len : b.len;
+    int c = n > 0 ? memcmp(a.ptr, b.ptr, n) : 0;
+    if (c != 0) return c;
+    return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+}
+
+/* Index of the key if present (*found = true), else the index it would be inserted at. */
+static inline uint32_t xsh_dict_find(XCtx *ctx, XVal d, XStr key, bool *found) {
+    uint32_t lo = 0, hi = d.len;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        int c = xsh_dict_cmp(xsh_val_to_xstr(ctx, d.as.list[2 * mid]), key);
+        if (c == 0) {
+            *found = true;
+            return mid;
+        }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    *found = false;
+    return lo;
+}
+
+static inline void xsh_require_dict(XCtx *ctx, XVal d, XLoc loc, const char *op) {
+    if (d.tag != XTAG_DICT) {
+        xsh_raise(ctx, loc, "%s: expected a dict, got %s", op, xsh_typeof_cstr(d));
+    }
+}
+
+static inline XVal xsh_dict_set(XCtx *ctx, XVal d, XVal k, XVal v, XLoc loc) {
+    xsh_require_dict(ctx, d, loc, "dict-set");
+    XStr key = xsh_dict_key(ctx, k, loc, "dict-set");
+    bool found = false;
+    uint32_t at = xsh_dict_find(ctx, d, key, &found);
+    uint32_t n = found ? d.len : d.len + 1;
+    XVal * restrict pairs = (XVal *)xarena_alloc(&ctx->arena, (size_t)(2 * n + 1) * sizeof(XVal));
+    if (at > 0) memcpy(pairs, d.as.list, (size_t)(2 * at) * sizeof(XVal));
+    pairs[2 * at] = xval_from_xstr(key);
+    pairs[2 * at + 1] = v;
+    uint32_t rest = found ? d.len - at - 1 : d.len - at;
+    uint32_t from = found ? at + 1 : at;
+    if (rest > 0) memcpy(pairs + 2 * (at + 1), d.as.list + 2 * from, (size_t)(2 * rest) * sizeof(XVal));
+    return xval_from_dict(pairs, n);
+}
+
+static inline XVal xsh_dict_new(XCtx *ctx, int argc, const XVal *argv, XLoc loc) {
+    if (argc % 2 != 0) {
+        xsh_raise(ctx, loc, "dict: expected key value pairs, got an odd number of arguments");
+    }
+    XVal d = xval_from_dict(NULL, 0);
+    for (int i = 0; i < argc; i += 2) {
+        XStr key = xsh_dict_key(ctx, argv[i], loc, "dict");
+        bool found = false;
+        xsh_dict_find(ctx, d, key, &found);
+        if (found) {
+            xsh_raise(ctx, loc, "dict: key \"%.*s\" given twice", (int)key.len, key.ptr);
+        }
+        d = xsh_dict_set(ctx, d, argv[i], argv[i + 1], loc);
+    }
+    return d;
+}
+
+static inline XVal xsh_dict_get(XCtx *ctx, int argc, const XVal *argv, XLoc loc) {
+    xsh_require_dict(ctx, argv[0], loc, "dict-get");
+    XStr key = xsh_dict_key(ctx, argv[1], loc, "dict-get");
+    bool found = false;
+    uint32_t at = xsh_dict_find(ctx, argv[0], key, &found);
+    if (found) return argv[0].as.list[2 * at + 1];
+    if (argc == 3) return argv[2];
+    xsh_raise(ctx, loc, "dict-get: key \"%.*s\" not found", (int)key.len, key.ptr);
+}
+
+static inline XVal xsh_dict_del(XCtx *ctx, XVal d, XVal k, XLoc loc) {
+    xsh_require_dict(ctx, d, loc, "dict-del");
+    XStr key = xsh_dict_key(ctx, k, loc, "dict-del");
+    bool found = false;
+    uint32_t at = xsh_dict_find(ctx, d, key, &found);
+    if (!found) return d;
+    uint32_t n = d.len - 1;
+    XVal * restrict pairs = (XVal *)xarena_alloc(&ctx->arena, (size_t)(2 * n + 1) * sizeof(XVal));
+    if (at > 0) memcpy(pairs, d.as.list, (size_t)(2 * at) * sizeof(XVal));
+    if (n > at) memcpy(pairs + 2 * at, d.as.list + 2 * (at + 1), (size_t)(2 * (n - at)) * sizeof(XVal));
+    return xval_from_dict(pairs, n);
+}
+
+/* part 0 = keys, 1 = values, 2 = {key value} pairs */
+static inline XVal xsh_dict_items(XCtx *ctx, XVal d, int part, XLoc loc, const char *op) {
+    xsh_require_dict(ctx, d, loc, op);
+    XVal * restrict items = (XVal *)xarena_alloc(&ctx->arena, (size_t)(d.len > 0 ? d.len : 1) * sizeof(XVal));
+    for (uint32_t i = 0; i < d.len; i++) {
+        if (part == 2) {
+            XVal * restrict pair = (XVal *)xarena_alloc(&ctx->arena, 2 * sizeof(XVal));
+            pair[0] = d.as.list[2 * i];
+            pair[1] = d.as.list[2 * i + 1];
+            items[i] = xval_from_xlist((XList){pair, 2});
+        } else {
+            items[i] = d.as.list[2 * i + part];
+        }
+    }
+    return xval_from_xlist((XList){items, d.len});
 }
 
 static inline XVal xsh_lrange(XCtx * restrict ctx, XVal list, XVal start_v, XVal end_v, XLoc loc) {
@@ -1432,6 +1604,9 @@ static inline XStr xsh_getenv_req(XCtx *ctx, const char *name, XLoc loc) {
 static inline void xsh_setenv_val(XCtx *ctx, const char *name, XVal val, XLoc loc) {
     if (val.tag == XTAG_LIST || val.tag == XTAG_INTLIST) {
         xsh_raise(ctx, loc, "set: value must be a string, got a list. Variables are environment variables; use join to make a string, or keep the list in a `with` binding.");
+    }
+    if (val.tag == XTAG_DICT) {
+        xsh_raise(ctx, loc, "set: value must be a string, got a dict. Variables are environment variables; keep the dict in a `with` binding.");
     }
     XStr s = xsh_val_to_xstr(ctx, val);
     char *cval = xarena_strdup(&ctx->arena, s.ptr, s.len);
@@ -3388,6 +3563,40 @@ static inline XVal xsh_call_named_builtin(XCtx *ctx, const char *name, int argc,
     if (strcmp(name, "lrange") == 0) {
         if (argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to lrange"));
         return xsh_lrange(ctx, argv[0], argv[1], argv[2], loc);
+    }
+    if (strcmp(name, "dict") == 0) {
+        return xsh_dict_new(ctx, argc, argv, loc);
+    }
+    if (strcmp(name, "dict-get") == 0) {
+        if (argc != 2 && argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-get"));
+        return xsh_dict_get(ctx, argc, argv, loc);
+    }
+    if (strcmp(name, "dict-set") == 0) {
+        if (argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-set"));
+        return xsh_dict_set(ctx, argv[0], argv[1], argv[2], loc);
+    }
+    if (strcmp(name, "dict-has?") == 0) {
+        if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-has?"));
+        xsh_require_dict(ctx, argv[0], loc, "dict-has?");
+        bool found = false;
+        xsh_dict_find(ctx, argv[0], xsh_dict_key(ctx, argv[1], loc, "dict-has?"), &found);
+        return xval_intstr_arena(ctx, found ? 1 : 0);
+    }
+    if (strcmp(name, "dict-del") == 0) {
+        if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-del"));
+        return xsh_dict_del(ctx, argv[0], argv[1], loc);
+    }
+    if (strcmp(name, "dict-keys") == 0) {
+        if (argc != 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-keys"));
+        return xsh_dict_items(ctx, argv[0], 0, loc, "dict-keys");
+    }
+    if (strcmp(name, "dict-values") == 0) {
+        if (argc != 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-values"));
+        return xsh_dict_items(ctx, argv[0], 1, loc, "dict-values");
+    }
+    if (strcmp(name, "dict-pairs") == 0) {
+        if (argc != 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to dict-pairs"));
+        return xsh_dict_items(ctx, argv[0], 2, loc, "dict-pairs");
     }
     if (strcmp(name, "split") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to split"));

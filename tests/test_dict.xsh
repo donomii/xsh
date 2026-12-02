@@ -1,0 +1,25 @@
+/* Dict tests. Needs stdlib.xsh for `test`. */
+
+with {d} = {[dict b 2 a 1]} {
+    test "dict typeof" dict [typeof d]
+    test "dict length" 2 [length d]
+    test "dict get" 1 [dict-get d a]
+    test "dict get default" none [dict-get d zz none]
+    test "dict has" 1 [dict-has? d b]
+    test "dict has not" 0 [dict-has? d zz]
+    test "dict keys sorted" {a b} [dict-keys d]
+    test "dict values by key" {1 2} [dict-values d]
+    test "dict pairs" {{a 1} {b 2}} [dict-pairs d]
+    test "dict dump" "{dict a 1 b 2}" [dump d]
+    test "dict set new" {a b c} [dict-keys [dict-set d c 3]]
+    test "dict set replace" 9 [dict-get [dict-set d a 9] a]
+    test "dict set keeps original" 1 [dict-get d a]
+    test "dict del" {b} [dict-keys [dict-del d a]]
+    test "dict del missing" 2 [length [dict-del d zz]]
+    test "dict eq" 1 [eq d [dict a 1 b 2]]
+    test "dict not eq" 0 [eq d [dict a 1 b 3]]
+    test "dict empty" 1 [empty? [dict]]
+    test "dict nested" 5 [dict-get [dict-get [dict-set d n [dict x 5]] n] x]
+    test "dict list value" {1 2 3} [dict-get [dict k {1 2 3}] k]
+    test "dict number key" yes [dict-get [dict 10 yes] 10]
+}

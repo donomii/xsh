@@ -211,6 +211,28 @@ integers and symbols.
 - `map f list`, `fold f accum list`, `reverse list`, `filter pred list`
   — provided by the standard library.
 
+### Dicts
+
+A dict maps string keys to values. Dicts are immutable: `dict-set` and
+`dict-del` return a new dict and leave the original unchanged. Keys are
+strings or symbols (a number key counts as its text) and are kept
+sorted by their bytes, so `dict-keys`, `dict-values`, `dict-pairs` and
+`dump` list them in that order. `typeof` returns `dict`; `length`,
+`empty?` and `eq` (structural) accept dicts. A dict cannot be assigned
+with `set`, because variables are environment variables; keep it in a
+`with` binding.
+
+- `dict k v …` — construct a dict from key value pairs. An odd number
+  of arguments or a repeated key is an error.
+- `dict-get d k [default]` — the value for `k`; without a default, a
+  missing key is an error.
+- `dict-set d k v` — a dict with `k` set to `v`.
+- `dict-del d k` — a dict without `k` (unchanged if `k` is absent).
+- `dict-has? d k` — `1` if `k` is present, `0` otherwise.
+- `dict-keys d`, `dict-values d` — the keys or values as a list.
+- `dict-pairs d` — the entries as a list of `{key value}` lists, for
+  `foreach`.
+
 ### File selection
 
 There is no implicit filename expansion (a `*` in a command word is
