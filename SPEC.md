@@ -79,6 +79,11 @@ Argument arity is checked before substitution; an arity mismatch is an
 error. A trailing `...` parameter collects the remaining arguments into
 a list (variadics).
 
+In C-compiled programs, a function passes small values directly and larger immutable values by pointer.
+Each function releases its own arena. When a function returns, it copies only the parts of the return value
+stored in its arena into the caller's arena. When a tail-call loop resets its arena, it copies only live
+storage that arena owns. A new list or closure retains pointers to values created by its caller.
+
 
 ## Commands
 
