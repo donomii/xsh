@@ -211,6 +211,38 @@ integers and symbols.
 - `map f list`, `fold f accum list`, `reverse list`, `filter pred list`
   — provided by the standard library.
 
+### Dicts, strings and JSON (standard library)
+
+These are written in xsh in `stdlib.xsh`. Indexes are bytes, like
+`substr`. A failing call prints its message to stderr and exits 1
+(`error message`).
+
+A dict is the list `{dict k1 v1 k2 v2 …}` with keys in insertion order;
+`dict-set` and `dict-del` return a new dict. `eq` and `dump` work on it
+as a list.
+
+- `dict-from {k v …}` — a dict from a flat key value list; an odd
+  number of items or a repeated key is an error. `[dict-from {}]` is
+  empty.
+- `dict? d` — `1` for a dict, `0` otherwise.
+- `dict-get d k` — the value for `k`; a missing key is an error.
+- `dict-get-or d k default` — the value for `k`, or `default`.
+- `dict-set d k v`, `dict-del d k`, `dict-has? d k`, `dict-size d`.
+- `dict-keys d`, `dict-values d`, `dict-pairs d` (a list of
+  `{key value}` lists, for `foreach`).
+- `string-bytes s` — the byte length of `s` (`length` counts
+  characters).
+- `string-find s sub`, `string-find-from s sub start` — the byte index
+  of the first `sub` (at or after `start`), or `-1`.
+- `string-replace s old new` — every non-overlapping `old` replaced by
+  `new`, left to right; an empty `old` is an error.
+- `json-encode v` — dicts become objects, lists arrays, void becomes
+  `null`, text that is a JSON number literal becomes a number, other
+  text a string.
+- `json-decode s` — objects become dicts, arrays lists, numbers keep
+  their text, `true`/`false` become `1`/`0`, `null` becomes void.
+  Errors name the byte offset.
+
 ### File selection
 
 There is no implicit filename expansion (a `*` in a command word is

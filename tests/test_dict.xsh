@@ -1,0 +1,28 @@
+/* Dict tests. Needs stdlib.xsh for `test`. */
+
+with {d} = {[dict-from {b 2 a 1}]} {
+    test "dict is dict" 1 [dict? d]
+    test "list is not dict" 0 [dict? {a b}]
+    test "dict size" 2 [dict-size d]
+    test "dict get" 1 [dict-get d a]
+    test "dict get default" none [dict-get-or d zz none]
+    test "dict get-or present" 1 [dict-get-or d a none]
+    test "dict has" 1 [dict-has? d b]
+    test "dict has not" 0 [dict-has? d zz]
+    test "dict keys in insertion order" {b a} [dict-keys d]
+    test "dict values" {2 1} [dict-values d]
+    test "dict pairs" {{b 2} {a 1}} [dict-pairs d]
+    test "dict dump" "{dict b 2 a 1}" [dump d]
+    test "dict set new" {b a c} [dict-keys [dict-set d c 3]]
+    test "dict set replace" 9 [dict-get [dict-set d a 9] a]
+    test "dict set keeps original" 1 [dict-get d a]
+    test "dict del" {b} [dict-keys [dict-del d a]]
+    test "dict del missing" 2 [dict-size [dict-del d zz]]
+    test "dict eq" 1 [eq d [dict-from {b 2 a 1}]]
+    test "dict not eq" 0 [eq d [dict-from {b 2 a 3}]]
+    test "dict empty" 0 [dict-size [dict-from {}]]
+    test "dict nested" 5 [dict-get [dict-get [dict-set d n [dict-from {x 5}]] n] x]
+    test "dict list value" {1 2 3} [dict-get [dict-from {k {1 2 3}}] k]
+    test "dict number key" yes [dict-get [dict-from {10 yes}] 10]
+    test "dict from evaluated values" {{x 7}} [dict-pairs [dict-from [list x [+ 3 4]]]]
+}

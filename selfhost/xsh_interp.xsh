@@ -675,7 +675,7 @@ func apply_builtin {name args fenv cap |
 		}
 	} else {
 	if [eq name "format"] { list [if [empty? args] { return "" } else { join args " " }] fenv } else {
-	if [eq name "dump"] { list [lindex args 0] fenv } else {
+	if [eq name "dump"] { list [dump [lindex args 0]] fenv } else {
 	if [eq name "set"] {
 		set [lindex args 0] [lindex args 1]
 		list "__silent__" fenv
@@ -692,7 +692,7 @@ func apply_builtin {name args fenv cap |
 	if [or [eq name "cwd"] [eq name "pwd"]] { list [cwd] fenv } else {
 	if [eq name "dirs"] { list [dirs] fenv } else {
 	if [eq name "clear"] { clear; list "__silent__" fenv } else {
-	if [eq name "now"] { list [now] fenv } else {
+	if [eq name "now"] { list [if [empty? args] { now } else { now [lindex args 0] }] fenv } else {
 	if [eq name "hostname"] { list [hostname] fenv } else {
 	if [eq name "user"] { list [user] fenv } else {
 	if [eq name "sleep"] { sleep [lindex args 0]; list "__silent__" fenv } else {
@@ -785,7 +785,7 @@ func eval_stmt {items env fenv cap |
 									if [eq hv "when"] {
 										with {cr} = { [eval_expr [lindex rest 0] env fenv] } {
 											if [eq [lindex cr 0] 0] {
-												list "__silent__" [lindex cr 1]
+												list [when 0 { id 0 }] [lindex cr 1]
 											} else {
 												with {bs} = { [lindex [lindex rest 1] 1] } {
 													eval_stmts bs 0 [length bs] env [lindex cr 1] cap ""
@@ -881,8 +881,10 @@ func maybe_print_val {v |
 			puts [format_repl_val v]
 		}
 	} else {
-		if [or [eq v "__silent__"] [eq v ""]] { return "" } else {
-			puts v
+		if [eq [typeof v] "void"] { return "" } else {
+			if [or [eq v "__silent__"] [eq v ""]] { return "" } else {
+				puts v
+			}
 		}
 	}
 }
