@@ -772,14 +772,40 @@ func emit_call_items {items env funcs cur_fn mode is_tail cur_params st |
 	}
 }
 
+func is_builtin_eq_condition {node funcs |
+	if [eq [lindex node 0] "sub"] {
+		with {items} = { [lindex node 1] } {
+			if [eq [length items] 3] {
+				and [eq [lindex items 0] {sym eq}] [not [eq [lookup_func funcs "eq" 0] 2]]
+			} else { id 0 }
+		}
+	} else { id 0 }
+}
+
+func emit_condition {node keyword env funcs cur_fn st |
+	if [is_builtin_eq_condition node funcs] {
+		with {args} = { [emit_expr_list [lrange [lindex node 1] 1 end] 0 2 env funcs cur_fn 0 st {}] } {
+			with {array} = { [emit_arg_array [lindex args 0] 2 [lindex args 1]] } {
+				with {name} = { [lindex array 0] } {
+					list [join [list "xsh_vals_equal(ctx, " name "[0], " name "[1])"] ""] [lindex array 1]
+				}
+			}
+		}
+	} else {
+		with {r} = { [emit_expr node env funcs cur_fn 0 st] } {
+			list [join [list "xsh_val_to_int64(ctx, " [lindex r 0] ", ((XLoc){\"\", 0, 0}), " [c_str keyword] ") != 0"] ""] [lindex r 1]
+		}
+	}
+}
+
 func emit_if {rest env funcs cur_fn mode is_tail cur_params st |
-	with {cr} = { [emit_expr [lindex rest 0] env funcs cur_fn 0 st] } {
+	with {cr} = { [emit_condition [lindex rest 0] "if" env funcs cur_fn st] } {
 		with {cv st1} = { [lindex cr 0] [lindex cr 1] } {
 			with {then_stmts} = { [lindex [lindex rest 1] 1] } {
 				with {has_else} = { [gt [length rest] 3] } {
 					with {else_stmts} = { [if has_else { lindex [lindex rest 3] 1 } else { return {} }] } {
 						if [eq is_tail 1] {
-							with {st2} = { [emit_line st1 [join [list "    if (xsh_val_to_int64(ctx, " cv ", ((XLoc){\"\", 0, 0}), \"if\") != 0) {"] ""]] } {
+							with {st2} = { [emit_line st1 [join [list "    if (" cv ") {"] ""]] } {
 								with {st3} = { [emit_tail_block then_stmts env funcs cur_fn mode cur_params st2] } {
 									with {st4} = { [emit_line st3 "    } else {"] } {
 										with {st5} = { [emit_tail_block else_stmts env funcs cur_fn mode cur_params st4] } {
@@ -792,7 +818,7 @@ func emit_if {rest env funcs cur_fn mode is_tail cur_params st |
 							with {rr} = { [fresh_tmp st1 "ifr"] } {
 								with {rv st2} = { [lindex rr 0] [lindex rr 1] } {
 									with {st3} = { [emit_line st2 [join [list "    XVal " rv " = xval_void();"] ""]] } {
-										with {st4} = { [emit_line st3 [join [list "    if (xsh_val_to_int64(ctx, " cv ", ((XLoc){\"\", 0, 0}), \"if\") != 0) {"] ""]] } {
+									with {st4} = { [emit_line st3 [join [list "    if (" cv ") {"] ""]] } {
 											with {st5} = { [emit_stmts_assign then_stmts 0 [length then_stmts] rv env funcs cur_fn mode st4] } {
 												with {st6} = { [emit_line st5 "    } else {"] } {
 													with {st7} = { [emit_stmts_assign else_stmts 0 [length else_stmts] rv env funcs cur_fn mode st6] } {
@@ -813,13 +839,13 @@ func emit_if {rest env funcs cur_fn mode is_tail cur_params st |
 }
 
 func emit_when {rest env funcs cur_fn mode st |
-	with {cr} = { [emit_expr [lindex rest 0] env funcs cur_fn 0 st] } {
+	with {cr} = { [emit_condition [lindex rest 0] "when" env funcs cur_fn st] } {
 		with {cv st1} = { [lindex cr 0] [lindex cr 1] } {
 			with {body_stmts} = { [lindex [lindex rest 1] 1] } {
 				with {rr} = { [fresh_tmp st1 "wr"] } {
 					with {rv st2} = { [lindex rr 0] [lindex rr 1] } {
 						with {st3} = { [emit_line st2 [join [list "    XVal " rv " = xval_void();"] ""]] } {
-							with {st4} = { [emit_line st3 [join [list "    if (xsh_val_to_int64(ctx, " cv ", ((XLoc){\"\", 0, 0}), \"when\") != 0) {"] ""]] } {
+							with {st4} = { [emit_line st3 [join [list "    if (" cv ") {"] ""]] } {
 								with {st5} = { [emit_stmts_assign body_stmts 0 [length body_stmts] rv env funcs cur_fn mode st4] } {
 									list rv [emit_line st5 "    }"]
 								}
@@ -1156,8 +1182,56 @@ func emit_hof_filter {rest env funcs cur_fn st |
 	}
 }
 
+func fold_concat_source {lam_parts input funcs |
+	with {params body} = { [lindex lam_parts 0] [lindex lam_parts 1] } {
+		if [and [eq [length params] 2] [eq [lindex input 0] "sub"]] {
+			with {acc item call} = { [lindex params 0] [lindex params 1] [lindex input 1] } {
+				if [and [eq [length call] 2] [not [eq acc item]]] {
+					with {prepend} = { [list {"sym" "cons"} [list "sym" item] [list "sym" acc]] } {
+						if [and [eq [lindex call 0] {"sym" "reverse"}] [eq body [list prepend]]] {
+							if [eq [lookup_func funcs "cons" 0] 2] { return {} } else { lindex call 1 }
+						} else { return {} }
+					}
+				} else { return {} }
+			}
+		} else { return {} }
+	}
+}
+
+func emit_fold_concat {seed source env funcs cur_fn st |
+	with {ir} = { [emit_expr seed env funcs cur_fn 0 st] } {
+		with {iv tmp} = { [lindex ir 0] [fresh_tmp [lindex ir 1] "seed"] } {
+			with {suffix} = { [lindex tmp 0] } {
+				with {s1} = { [emit_line [lindex tmp 1] [join [list "    XVal " suffix " = " iv ";"] ""]] } {
+					with {lr} = { [emit_expr source env funcs cur_fn 0 s1] } {
+						with {prefix result} = { [lindex lr 0] [fresh_tmp [lindex lr 1] "concat"] } {
+							with {rv s2} = { [lindex result 0] [lindex result 1] } {
+								with {line} = { [join [list "    XVal " rv " = xsh_fold_concat(ctx, " prefix ", " suffix ", ((XLoc){\"\", 0, 0}));"] ""] } {
+									list rv [emit_err_check [emit_line s2 line] cur_fn]
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func emit_hof_fold {rest env funcs cur_fn st |
-	with {lam_parts ir} = { [split_lambda_block [lindex [lindex rest 0] 1]] [emit_expr [lindex rest 1] env funcs cur_fn 0 st] } {
+	with {parts} = { [split_lambda_block [lindex [lindex rest 0] 1]] } {
+		with {source} = { [fold_concat_source parts [lindex rest 2] funcs] } {
+			if [empty? source] {
+				emit_fold_loop rest parts env funcs cur_fn st
+			} else {
+				emit_fold_concat [lindex rest 1] source env funcs cur_fn st
+			}
+		}
+	}
+}
+
+func emit_fold_loop {rest lam_parts env funcs cur_fn st |
+	with {ir} = { [emit_expr [lindex rest 1] env funcs cur_fn 0 st] } {
 		with {params body iv st1} = { [lindex lam_parts 0] [lindex lam_parts 1] [lindex ir 0] [lindex ir 1] } {
 			with {lr} = { [emit_expr [lindex rest 2] env funcs cur_fn 0 st1] } {
 				with {lv st2} = { [lindex lr 0] [lindex lr 1] } {
@@ -1270,23 +1344,35 @@ func emit_general_call {head rest env funcs cur_fn mode is_tail cur_params st |
 	}
 }
 
+func emit_arg_array {vars argc st |
+	with {ar} = { [fresh_tmp st "ba"] } {
+		with {arr st1} = { [lindex ar 0] [lindex ar 1] } {
+			with {st2} = { [emit_line st1 [join [list "    XVal " arr "[" argc "];"] ""]] } {
+				list arr [emit_arr_assigns arr vars 0 argc st2]
+			}
+		}
+	}
+}
+
+func c_builtin_expr {name argc arr mode |
+	with {native} = { [if [eq argc 2] {
+		env_lookup {{"+" "add"} {"-" "sub"} {"*" "mul"} {"/" "div"} {"lt" "lt"} {"gt" "gt"}} name 0
+	} else { id "" }] } {
+		if [eq native ""] {
+			join [list "xsh_call_named_builtin(ctx, " [c_str name] ", " argc ", " arr ", " mode ", ((XLoc){\"\", 0, 0}))"] ""
+		} else {
+			join [list "xsh_int_" native "(ctx, " arr "[0], " arr "[1], ((XLoc){\"\", 0, 0}))"] ""
+		}
+	}
+}
+
 func emit_builtin_call {name vars argc cur_fn mode st |
 	with {tr} = { [fresh_tmp st "br"] } {
 		with {rv st1} = { [lindex tr 0] [lindex tr 1] } {
-			if [eq argc 0] {
-				with {st2} = { [emit_line st1 [join [list "    XVal " rv " = xsh_call_named_builtin(ctx, " [c_str name] ", 0, NULL, " mode ", ((XLoc){\"\", 0, 0}));"] ""]] } {
-					list rv [emit_err_check st2 cur_fn]
-				}
-			} else {
-				with {ar} = { [fresh_tmp st1 "ba"] } {
-					with {arr st2} = { [lindex ar 0] [lindex ar 1] } {
-						with {st3} = { [emit_line st2 [join [list "    XVal " arr "[" argc "];"] ""]] } {
-							with {st4} = { [emit_arr_assigns arr vars 0 argc st3] } {
-								with {st5} = { [emit_line st4 [join [list "    XVal " rv " = xsh_call_named_builtin(ctx, " [c_str name] ", " argc ", " arr ", " mode ", ((XLoc){\"\", 0, 0}));"] ""]] } {
-									list rv [emit_err_check st5 cur_fn]
-								}
-							}
-						}
+			with {ar} = { [if [eq argc 0] { list "NULL" st1 } else { emit_arg_array vars argc st1 }] } {
+				with {call} = { [c_builtin_expr name argc [lindex ar 0] mode] } {
+					with {st2} = { [emit_line [lindex ar 1] [join [list "    XVal " rv " = " call ";"] ""]] } {
+						list rv [emit_err_check st2 cur_fn]
 					}
 				}
 			}
@@ -1445,7 +1531,8 @@ func emit_main_prologue {st |
 		with {s2} = { [emit_line s1 "    signal(SIGPIPE, SIG_IGN);"] } {
 			with {s3} = { [emit_line s2 "    xsh_init_args(argc, argv);"] } {
 				with {s4} = { [emit_line s3 "    xsh_init_script_dir(argv[0]);"] } {
-					with {s5} = { [emit_line s4 "    XCtx ctx_val;"] } {
+					# The error context is modified between setjmp and longjmp in main.
+					with {s5} = { [emit_line s4 "    static XCtx ctx_val;"] } {
 						with {s6} = { [emit_line s5 "    xsh_ctx_init(&ctx_val);"] } {
 							with {s7} = { [emit_line s6 "    XCtx * restrict ctx = &ctx_val;"] } {
 								with {s8} = { [emit_line s7 "    jmp_buf top_jb;"] } {

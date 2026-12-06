@@ -203,7 +203,31 @@ static void return_error(bool pending, enum error_origin origin) {
     xsh_ctx_destroy(&ctx);
 }
 
+static void single_byte_substrings(void) {
+    XCtx ctx;
+    xsh_ctx_init(&ctx);
+    XArenaMark before = xarena_mark(&ctx.arena);
+    for (unsigned int byte = 0; byte < 256; ++byte) {
+        unsigned char input[] = {byte, byte, 0};
+        XStr text = {(const char *)input, 2, 1};
+        XStr first = xsh_substr(&ctx, text, -1, 1);
+        XStr last = xsh_substr(&ctx, text, 1, INT64_MAX);
+        input[0] = input[1] = 0;
+        CHECK("single-byte substring", first.len == 1 && last.len == 1);
+        CHECK("single-byte substring", first.is_sym == 0 && last.is_sym == 0);
+        CHECK("single-byte substring", (unsigned char)first.ptr[0] == byte && (unsigned char)last.ptr[0] == byte);
+        CHECK("single-byte substring", first.ptr[1] == 0 && last.ptr[1] == 0);
+    }
+    CHECK("single-byte substring", ctx.arena.cur == before.chunk && ctx.arena.cur->used == before.used);
+    XStr text = {"a\0b", 3, 0};
+    XStr two = xsh_substr(&ctx, text, 1, 2);
+    CHECK("multi-byte substring", two.len == 2 && memcmp(two.ptr, "\0b\0", 3) == 0);
+    CHECK("empty substring", xsh_substr(&ctx, text, 3, 1).len == 0 && xsh_substr(&ctx, text, 0, 0).len == 0);
+    xsh_ctx_destroy(&ctx);
+}
+
 int main(void) {
+    single_byte_substrings();
     for (enum transfer how = LOOP; how <= TYPED_RETURN; ++how) {
         caller_value(how, false);
         caller_value(how, true);

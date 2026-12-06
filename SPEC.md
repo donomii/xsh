@@ -84,6 +84,11 @@ Each function releases its own arena. When a function returns, it copies only th
 stored in its arena into the caller's arena. When a tail-call loop resets its arena, it copies only live
 storage that arena owns. A new list or closure retains pointers to values created by its caller.
 
+In the C backend, a built-in `eq` used directly as an `if` or `when` condition compares its operands
+without allocating a result string. A one-byte `substr` result uses immutable shared storage.
+For lists, `fold {acc item | cons item acc} right [reverse left]` constructs the combined element array
+in one allocation when `cons` resolves to the built-in. An empty left list returns the accumulator directly.
+
 
 ## Commands
 
