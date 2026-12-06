@@ -889,7 +889,7 @@ func maybe_print_val {v |
 	}
 }
 
-# === Interactive Line Editor (lined in XSH) ===
+# === Interactive Line Editor (fish-style lined in XSH) ===
 
 func builtin_names_list {|
 	list "+" "-" "*" "/" "eq" "lt" "gt" "nand" "and" "or" "not" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "range" "reverse" "split" "join" "chr" "ord" "substr" "trimRight" "typeof" "puts" "put" "format" "dump" "set" "getenv" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "sleep" "files" "glob" "loadfile" "writefile" "file-exists?" "realpath" "isatty?" "last-exit-code" "jobs" "exit" "prompt" "type" "pipe" "map" "filter" "fold" "eval" "func" "proc" "with" "if" "when" "foreach" "seq" "help" "builtins"
@@ -937,13 +937,63 @@ func concat_lists {a b i n acc |
 
 func merge2 {a b | concat_lists a b 0 [length b] [reverse a] }
 
+func is_word_break {c |
+	if [is_space c] { return 1 } else {
+		if [eq c 91] { return 1 } else {
+			if [eq c 93] { return 1 } else {
+				if [eq c 123] { return 1 } else {
+					if [eq c 125] { return 1 } else {
+						if [eq c 59] { return 1 } else { return 0 }
+					}
+				}
+			}
+		}
+	}
+}
+
 func find_word_start {buf pos |
 	if [eq pos 0] { return 0 } else {
 		with {c} = { [ord [substr buf [- pos 1] 1]] } {
-			if [or [is_space c] [or [eq c 91] [eq c 123]]] { return pos } else {
+			if [is_word_break c] { return pos } else {
 				find_word_start buf [- pos 1]
 			}
 		}
+	}
+}
+
+func skip_breaks_left {buf pos |
+	if [eq pos 0] { return 0 } else {
+		if [is_word_break [ord [substr buf [- pos 1] 1]]] {
+			skip_breaks_left buf [- pos 1]
+		} else { return pos }
+	}
+}
+
+func find_word_prev {buf pos |
+	find_word_start buf [skip_breaks_left buf pos]
+}
+
+func skip_word_right {buf pos blen |
+	if [eq pos blen] { return blen } else {
+		if [is_word_break [ord [substr buf pos 1]]] {
+			return pos
+		} else {
+			skip_word_right buf [+ pos 1] blen
+		}
+	}
+}
+
+func skip_breaks_right {buf pos blen |
+	if [eq pos blen] { return blen } else {
+		if [is_word_break [ord [substr buf pos 1]]] {
+			skip_breaks_right buf [+ pos 1] blen
+		} else { return pos }
+	}
+}
+
+func find_word_next {buf pos |
+	with {blen} = { [byte_len buf] } {
+		skip_word_right buf [skip_breaks_right buf pos blen] blen
 	}
 }
 
@@ -961,42 +1011,151 @@ func first_word_of {buf |
 	}
 }
 
+func last_slash_loop {s i |
+	if [lt i 0] { return -1 } else {
+		if [eq [ord [substr s i 1]] 47] { return i } else {
+			last_slash_loop s [- i 1]
+		}
+	}
+}
+
+func last_slash {s | last_slash_loop s [- [byte_len s] 1] }
+
+func format_path_cands {entries dirs dir_disp pfx i n acc |
+	if [eq i n] { reverse acc } else {
+		with {el} = { [lindex entries i] } {
+			if [starts_with el pfx] {
+				with {suf} = { [if [list_contains dirs el 0] { return "/" } else { return "" }] } {
+					with {full} = { [join [list dir_disp el suf] ""] } {
+						if [list_contains acc full 0] {
+							format_path_cands entries dirs dir_disp pfx [+ i 1] n acc
+						} else {
+							format_path_cands entries dirs dir_disp pfx [+ i 1] n [cons full acc]
+						}
+					}
+				}
+			} else {
+				format_path_cands entries dirs dir_disp pfx [+ i 1] n acc
+			}
+		}
+	}
+}
+
+func complete_paths {tok dirs_only |
+	with {sl tlen} = { [last_slash tok] [byte_len tok] } {
+		with {dir_disp base} = {
+			[if [lt sl 0] { return "" } else { substr tok 0 [+ sl 1] }]
+			[if [lt sl 0] { return tok } else { substr tok [+ sl 1] [- tlen [+ sl 1]] }]
+		} {
+			with {dir_fs} = { [if [eq dir_disp ""] { return "." } else { expand_tilde dir_disp }] } {
+				with {ds} = { [list-dirs dir_fs] } {
+					if [eq dirs_only 1] {
+						format_path_cands ds ds dir_disp base 0 [length ds] {}
+					} else {
+						with {fs} = { [files dir_fs] } {
+							format_path_cands fs ds dir_disp base 0 [length fs] {}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func common_prefix2_loop {a b i lim |
+	if [eq i lim] { substr a 0 i } else {
+		if [eq [substr a i 1] [substr b i 1]] {
+			common_prefix2_loop a b [+ i 1] lim
+		} else { substr a 0 i }
+	}
+}
+
+func common_prefix2 {a b |
+	with {la lb} = { [byte_len a] [byte_len b] } {
+		common_prefix2_loop a b 0 [if [lt la lb] { return la } else { return lb }]
+	}
+}
+
+func common_prefix_list_loop {xs i n cur |
+	if [eq i n] { return cur } else {
+		common_prefix_list_loop xs [+ i 1] n [common_prefix2 cur [lindex xs i]]
+	}
+}
+
+func common_prefix_list {xs |
+	if [empty? xs] { return "" } else {
+		common_prefix_list_loop xs 1 [length xs] [lindex xs 0]
+	}
+}
+
 func get_completions {buf cur fenv execs |
 	with {ws} = { [find_word_start buf cur] } {
 		with {pfx wcnt} = { [substr buf ws [- cur ws]] [count_words_before buf ws] } {
-			if [eq wcnt 0] {
+			if [and [eq wcnt 0] [lt [last_slash pfx] 0]] {
 				with {pool} = { [merge2 [merge2 [builtin_names_list] [collect_fenv_names fenv 0 [length fenv] {}]] execs] } {
 					filter_prefix_uniq pool pfx 0 [length pool] {}
 				}
 			} else {
-				with {cmd} = { [first_word_of buf] } {
-					with {tlu} = { [env_get fenv [join [list "__type__" cmd] ""] 0] } {
-						if [eq [lindex tlu 0] 1] {
-							with {sig} = { [lindex tlu 1] } {
-								with {idx} = { [- wcnt 1] } {
-									with {pt} = { [if [lt idx [length sig]] { lindex sig idx } else { return "file" }] } {
-										if [eq pt "directory"] {
-											with {ds} = { [list-dirs "."] } { filter_prefix_uniq ds pfx 0 [length ds] {} }
-										} else {
-											if [eq pt "executable"] {
-												filter_prefix_uniq execs pfx 0 [length execs] {}
+				if [eq wcnt 0] {
+					complete_paths pfx 0
+				} else {
+					with {cmd} = { [first_word_of buf] } {
+						with {tlu} = { [env_get fenv [join [list "__type__" cmd] ""] 0] } {
+							if [eq [lindex tlu 0] 1] {
+								with {sig} = { [lindex tlu 1] } {
+									with {idx} = { [- wcnt 1] } {
+										with {pt} = { [if [lt idx [length sig]] { lindex sig idx } else { return "file" }] } {
+											if [eq pt "directory"] {
+												complete_paths pfx 1
 											} else {
-												with {fs} = { [files "."] } { filter_prefix_uniq fs pfx 0 [length fs] {} }
+												if [eq pt "executable"] {
+													filter_prefix_uniq execs pfx 0 [length execs] {}
+												} else {
+													complete_paths pfx 0
+												}
 											}
 										}
 									}
 								}
-							}
-						} else {
-							if [eq cmd "cd"] {
-								with {ds} = { [list-dirs "."] } { filter_prefix_uniq ds pfx 0 [length ds] {} }
 							} else {
-								with {fs} = { [files "."] } { filter_prefix_uniq fs pfx 0 [length fs] {} }
+								if [eq cmd "cd"] {
+									complete_paths pfx 1
+								} else {
+									complete_paths pfx 0
+								}
 							}
 						}
 					}
 				}
 			}
+		}
+	}
+}
+
+# === Fish-style History Autosuggestions & Prefix Search ===
+
+func find_autosugg_loop {hist buf blen i |
+	if [lt i 0] { return "" } else {
+		with {h} = { [lindex hist i] } {
+			with {hlen} = { [byte_len h] } {
+				if [gt hlen blen] {
+					if [starts_with h buf] {
+						substr h blen [- hlen blen]
+					} else {
+						find_autosugg_loop hist buf blen [- i 1]
+					}
+				} else {
+					find_autosugg_loop hist buf blen [- i 1]
+				}
+			}
+		}
+	}
+}
+
+func find_autosuggestion {hist buf |
+	with {blen} = { [byte_len buf] } {
+		if [eq blen 0] { return "" } else {
+			find_autosugg_loop hist buf blen [- [length hist] 1]
 		}
 	}
 }
@@ -1013,6 +1172,126 @@ func find_hist_match {hist q i skip |
 			}
 		}
 	}
+}
+
+func hist_prev_match {hist pfx i |
+	if [lt i 0] { return -1 } else {
+		if [eq pfx ""] { return i } else {
+			if [starts_with [lindex hist i] pfx] { return i } else {
+				hist_prev_match hist pfx [- i 1]
+			}
+		}
+	}
+}
+
+func hist_next_match {hist pfx i n |
+	if [eq i n] { return n } else {
+		if [eq pfx ""] { return i } else {
+			if [starts_with [lindex hist i] pfx] { return i } else {
+				hist_next_match hist pfx [+ i 1] n
+			}
+		}
+	}
+}
+
+# === Real-time Fish-style Syntax Highlighting ===
+
+func is_valid_cmd {w cmd_pool |
+	if [list_contains cmd_pool w 0] { return 1 } else {
+		if [gt [last_slash w] -1] {
+			file-exists? [expand_tilde w]
+		} else { return 0 }
+	}
+}
+
+func hl_scan_str {buf pos blen |
+	if [eq pos blen] { return blen } else {
+		with {c} = { [ord [substr buf pos 1]] } {
+			if [eq c 92] {
+				if [lt [+ pos 1] blen] { hl_scan_str buf [+ pos 2] blen } else { return blen }
+			} else {
+				if [eq c 34] { return [+ pos 1] } else {
+					hl_scan_str buf [+ pos 1] blen
+				}
+			}
+		}
+	}
+}
+
+func hl_scan_word {buf pos blen |
+	if [eq pos blen] { return blen } else {
+		with {c} = { [ord [substr buf pos 1]] } {
+			if [is_delim c] { return pos } else {
+				hl_scan_word buf [+ pos 1] blen
+			}
+		}
+	}
+}
+
+func hl_loop {buf pos blen expect_cmd cmd_pool esc acc |
+	if [eq pos blen] {
+		join [reverse acc] ""
+	} else {
+		with {ch} = { [substr buf pos 1] } {
+			with {c} = { [ord ch] } {
+				if [or [is_space c] [eq c 10]] {
+					hl_loop buf [+ pos 1] blen expect_cmd cmd_pool esc [cons ch acc]
+				} else {
+					if [eq c 35] {
+						with {rest} = { [substr buf pos [- blen pos]] } {
+							join [reverse [cons [join [list esc "[90m" rest esc "[0m"] ""] acc]] ""
+						}
+					} else {
+						if [eq c 34] {
+							with {ep} = { [hl_scan_str buf [+ pos 1] blen] } {
+								with {seg} = { [substr buf pos [- ep pos]] } {
+									hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[33m" seg esc "[0m"] ""] acc]
+								}
+							}
+						} else {
+							if [or [eq c 91] [or [eq c 59] [eq c 124]]] {
+								hl_loop buf [+ pos 1] blen 1 cmd_pool esc [cons [join [list esc "[1;32m" ch esc "[0m"] ""] acc]
+							} else {
+								if [or [eq c 93] [or [eq c 123] [eq c 125]]] {
+									hl_loop buf [+ pos 1] blen 0 cmd_pool esc [cons [join [list esc "[1;32m" ch esc "[0m"] ""] acc]
+								} else {
+									with {ep} = { [hl_scan_word buf pos blen] } {
+										with {w} = { [substr buf pos [- ep pos]] } {
+											if [eq expect_cmd 1] {
+												if [is_valid_cmd w cmd_pool] {
+													hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[36m" w esc "[0m"] ""] acc]
+												} else {
+													hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[31m" w esc "[0m"] ""] acc]
+												}
+											} else {
+												if [eq [ord [substr w 0 1]] 36] {
+													hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[35m" w esc "[0m"] ""] acc]
+												} else {
+													if [eq [ord [substr w 0 1]] 45] {
+														hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[94m" w esc "[0m"] ""] acc]
+													} else {
+														if [file-exists? [expand_tilde w]] {
+															hl_loop buf ep blen 0 cmd_pool esc [cons [join [list esc "[4m" w esc "[0m"] ""] acc]
+														} else {
+															hl_loop buf ep blen 0 cmd_pool esc [cons w acc]
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func highlight_buf {buf cmd_pool |
+	hl_loop buf 0 [byte_len buf] 1 cmd_pool [chr 27] {}
 }
 
 func render_popup_rows {cands sel start i lim acc |
@@ -1035,21 +1314,24 @@ func render_popup_rows {cands sel start i lim acc |
 	}
 }
 
-func draw_editor {prompt_str buf cur mode search_q search_match cands csel |
+func draw_editor {prompt_str buf cur mode search_q search_match cands csel sugg cmd_pool |
 	with {esc cr nl} = { [chr 27] [chr 13] [chr 10] } {
 		if [eq mode "search"] {
-			tty-write [join [list cr esc "[0J(reverse-i-search)'" search_q "': " search_match] ""]
+			tty-write [join [list cr esc "[0J" esc "[36m(search)" esc "[0m '" search_q "': " esc "[1m" search_match esc "[0m"] ""]
 		} else {
-			with {blen} = { [byte_len buf] } {
-				with {back} = { [- blen cur] } {
+			with {blen slen hl} = { [byte_len buf] [byte_len sugg] [highlight_buf buf cmd_pool] } {
+				with {sugg_str back} = {
+					[if [gt slen 0] { join [list esc "[90m" sugg esc "[0m"] "" } else { return "" }]
+					[+ [- blen cur] slen]
+				} {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
 						with {tot} = { [length cands] } {
-							with {vis} = { [if [gt tot 6] { return 6 } else { return tot }] } {
-								with {start} = { [if [gt csel 5] { - csel 5 } else { return 0 }] } {
-									with {hdr} = { [join [list nl esc "[2K" esc "[2m[" [+ csel 1] "/" tot "] Tab/Arrows:select Enter/F5:insert F2-F4:pick Esc:close" esc "[0m"] ""] } {
+							with {vis} = { [if [gt tot 8] { return 8 } else { return tot }] } {
+								with {start} = { [if [gt csel 7] { - csel 7 } else { return 0 }] } {
+									with {hdr} = { [join [list nl esc "[2K" esc "[2m[" [+ csel 1] "/" tot "] Tab/Shift+Tab/Arrows:select Enter:insert Esc:close" esc "[0m"] ""] } {
 										with {rows} = { [render_popup_rows cands csel start 0 vis {}] } {
 											with {up_n} = { [+ vis 1] } {
-												tty-write [join [list cr esc "[0J" prompt_str buf hdr rows esc "[" up_n "A" cr prompt_str buf] ""]
+												tty-write [join [list cr esc "[0J" prompt_str hl sugg_str hdr rows esc "[" up_n "A" cr prompt_str hl sugg_str] ""]
 												if [gt back 0] { tty-write [join [list esc "[" back "D"] ""] }
 											}
 										}
@@ -1058,7 +1340,7 @@ func draw_editor {prompt_str buf cur mode search_q search_match cands csel |
 							}
 						}
 					} else {
-						tty-write [join [list cr esc "[0J" prompt_str buf] ""]
+						tty-write [join [list cr esc "[0J" prompt_str hl sugg_str] ""]
 						if [gt back 0] { tty-write [join [list esc "[" back "D"] ""] }
 					}
 				}
@@ -1067,19 +1349,26 @@ func draw_editor {prompt_str buf cur mode search_q search_match cands csel |
 	}
 }
 
-func insert_candidate {buf cur cand |
-	with {ws blen} = { [find_word_start buf cur] [byte_len buf] } {
+func insert_candidate {buf cur cand add_space |
+	with {ws blen clen} = { [find_word_start buf cur] [byte_len buf] [byte_len cand] } {
 		with {before after} = { [substr buf 0 ws] [substr buf cur [- blen cur]] } {
-			with {nbuf} = { [join [list before cand after] ""] } {
-				list nbuf [+ ws [byte_len cand]]
+			with {ends_slash} = { [if [gt clen 0] { eq [ord [substr cand [- clen 1] 1]] 47 } else { return 0 }] } {
+				with {sp} = { [if [and [eq add_space 1] [and [eq ends_slash 0] [eq after ""]]] { return " " } else { return "" }] } {
+					with {nbuf} = { [join [list before cand sp after] ""] } {
+						list nbuf [+ [+ ws clen] [byte_len sp]]
+					}
+				}
 			}
 		}
 	}
 }
 
-func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off cands csel fenv execs |
-	with {smatch} = { [if [eq mode "search"] { find_hist_match hist search_q [- [length hist] 1] search_off } else { return "" }] } {
-		draw_editor prompt_str buf cur mode search_q smatch cands csel
+func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off cands csel killbuf fenv execs cmd_pool |
+	with {smatch sugg} = {
+		[if [eq mode "search"] { find_hist_match hist search_q [- [length hist] 1] search_off } else { return "" }]
+		[if [eq mode "edit"] { find_autosuggestion hist buf } else { return "" }]
+	} {
+		draw_editor prompt_str buf cur mode search_q smatch cands csel sugg cmd_pool
 		with {k} = { [tty-read-key] } {
 			with {kind ch} = { [lindex k 0] [lindex k 1] } {
 				if [eq kind "EOF"] {
@@ -1089,35 +1378,37 @@ func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off can
 				if [eq mode "search"] {
 					if [eq kind "ENTER"] {
 						with {res} = { [if [eq smatch ""] { return buf } else { return smatch }] } {
-							lined_loop prompt_str res [byte_len res] hist [length hist] saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str res [byte_len res] hist [length hist] saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					} else {
 					if [or [eq kind "ESC"] [or [eq kind "CTRL_C"] [eq kind "CTRL_G"]]] {
-						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 					} else {
 					if [eq kind "CTRL_R"] {
-						lined_loop prompt_str buf cur hist hidx saved "search" search_q [+ search_off 1] {} 0 fenv execs
+						lined_loop prompt_str buf cur hist hidx saved "search" search_q [+ search_off 1] {} 0 killbuf fenv execs cmd_pool
 					} else {
 					if [eq kind "BACKSPACE"] {
 						with {qn} = { [byte_len search_q] } {
 							with {nq} = { [if [gt qn 0] { substr search_q 0 [- qn 1] } else { return "" }] } {
-								lined_loop prompt_str buf cur hist hidx saved "search" nq 0 {} 0 fenv execs
+								lined_loop prompt_str buf cur hist hidx saved "search" nq 0 {} 0 killbuf fenv execs cmd_pool
 							}
 						}
 					} else {
 					if [eq kind "CHAR"] {
-						lined_loop prompt_str buf cur hist hidx saved "search" [join [list search_q ch] ""] 0 {} 0 fenv execs
+						lined_loop prompt_str buf cur hist hidx saved "search" [join [list search_q ch] ""] 0 {} 0 killbuf fenv execs cmd_pool
 					} else {
-						lined_loop prompt_str buf cur hist hidx saved "search" search_q search_off {} 0 fenv execs
+						lined_loop prompt_str buf cur hist hidx saved "search" search_q search_off {} 0 killbuf fenv execs cmd_pool
 					}}}}}
 				} else {
 				# Edit / Popup mode
 				if [eq kind "ENTER"] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
-						with {ir} = { [insert_candidate buf cur [lindex cands csel]] } {
-							lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 fenv execs
+						with {ir} = { [insert_candidate buf cur [lindex cands csel] 1] } {
+							lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					} else {
+						# Redraw cleanly without ghost autosuggestion before newline
+						draw_editor prompt_str buf [byte_len buf] "edit" "" "" {} 0 "" cmd_pool
 						tty-write [join [list [chr 27] "[0J" [chr 13] [chr 10]] ""]
 						list 1 buf
 					}
@@ -1126,65 +1417,94 @@ func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off can
 					tty-write [join [list [chr 27] "[0J^C" [chr 13] [chr 10]] ""]
 					list 1 ""
 				} else {
+				if [eq kind "CTRL_L"] {
+					tty-write [join [list [chr 27] "[2J" [chr 27] "[H"] ""]
+					lined_loop prompt_str buf cur hist hidx saved mode search_q search_off cands csel killbuf fenv execs cmd_pool
+				} else {
 				if [eq kind "CTRL_D"] {
 					if [eq [byte_len buf] 0] {
 						tty-write [join [list [chr 27] "[0J" [chr 13] [chr 10]] ""]
 						list 0 ""
 					} else {
-						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+						with {blen} = { [byte_len buf] } {
+							if [lt cur blen] {
+								lined_loop prompt_str [join [list [substr buf 0 cur] [substr buf [+ cur 1] [- blen [+ cur 1]]]] ""] cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+							} else {
+								lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+							}
+						}
 					}
 				} else {
 				if [eq kind "CTRL_R"] {
-					lined_loop prompt_str buf cur hist hidx saved "search" "" 0 {} 0 fenv execs
+					lined_loop prompt_str buf cur hist hidx saved "search" "" 0 {} 0 killbuf fenv execs cmd_pool
 				} else {
 				if [eq kind "TAB"] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
 						with {nc} = { [if [lt [+ csel 1] [length cands]] { + csel 1 } else { return 0 }] } {
-							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc killbuf fenv execs cmd_pool
 						}
 					} else {
 						with {cs} = { [get_completions buf cur fenv execs] } {
 							if [eq [length cs] 0] {
-								lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+								lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 							} else {
 								if [eq [length cs] 1] {
-									with {ir} = { [insert_candidate buf cur [lindex cs 0]] } {
-										lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 fenv execs
+									with {ir} = { [insert_candidate buf cur [lindex cs 0] 1] } {
+										lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 									}
 								} else {
-									lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cs 0 fenv execs
+									with {ws} = { [find_word_start buf cur] } {
+										with {pfx lcp} = { [substr buf ws [- cur ws]] [common_prefix_list cs] } {
+											if [gt [byte_len lcp] [byte_len pfx]] {
+												with {ir} = { [insert_candidate buf cur lcp 0] } {
+													lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "popup" "" 0 cs 0 killbuf fenv execs cmd_pool
+												}
+											} else {
+												lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cs 0 killbuf fenv execs cmd_pool
+											}
+										}
+									}
 								}
 							}
 						}
 					}
 				} else {
+				if [eq kind "BTAB"] {
+					if [and [eq mode "popup"] [gt [length cands] 0]] {
+						with {nc} = { [if [gt csel 0] { - csel 1 } else { - [length cands] 1 }] } {
+							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc killbuf fenv execs cmd_pool
+						}
+					} else {
+						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+					}
+				} else {
 				if [eq kind "ESC"] {
-					lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+					lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 				} else {
 				if [eq kind "F5"] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
-						with {ir} = { [insert_candidate buf cur [lindex cands csel]] } {
-							lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 fenv execs
+						with {ir} = { [insert_candidate buf cur [lindex cands csel] 1] } {
+							lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					} else {
-						lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel fenv execs
+						lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel killbuf fenv execs cmd_pool
 					}
 				} else {
 				if [or [eq kind "F2"] [or [eq kind "F3"] [eq kind "F4"]]] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
-						with {start off} = { [if [gt csel 5] { - csel 5 } else { return 0 }] [if [eq kind "F2"] { return 0 } else { if [eq kind "F3"] { return 1 } else { return 2 } }] } {
+						with {start off} = { [if [gt csel 7] { - csel 7 } else { return 0 }] [if [eq kind "F2"] { return 0 } else { if [eq kind "F3"] { return 1 } else { return 2 } }] } {
 							with {pick} = { [+ start off] } {
 								if [lt pick [length cands]] {
-									with {ir} = { [insert_candidate buf cur [lindex cands pick]] } {
-										lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 fenv execs
+									with {ir} = { [insert_candidate buf cur [lindex cands pick] 1] } {
+										lined_loop prompt_str [lindex ir 0] [lindex ir 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 									}
 								} else {
-									lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel fenv execs
+									lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel killbuf fenv execs cmd_pool
 								}
 							}
 						}
 					} else {
-						lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel fenv execs
+						lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel killbuf fenv execs cmd_pool
 					}
 				} else {
 				if [eq kind "F1"] {
@@ -1194,105 +1514,169 @@ func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off can
 				if [or [eq kind "F6"] [or [eq kind "F7"] [or [eq kind "F8"] [or [eq kind "F9"] [eq kind "F10"]]]]] {
 					with {fk} = { [getenv kind] } {
 						if [eq fk ""] {
-							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						} else {
 							tty-write [join [list [chr 27] "[0J" [chr 13] [chr 10]] ""]
 							list 1 fk
 						}
 					}
 				} else {
-				if [eq kind "UP"] {
+				if [or [eq kind "UP"] [eq kind "CTRL_P"]] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
 						with {nc} = { [if [gt csel 0] { - csel 1 } else { - [length cands] 1 }] } {
-							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc killbuf fenv execs cmd_pool
 						}
 					} else {
-						if [gt hidx 0] {
-							with {nsaved nh} = { [if [eq hidx [length hist]] { return buf } else { return saved }] [- hidx 1] } {
-								with {hb} = { [lindex hist nh] } {
-									lined_loop prompt_str hb [byte_len hb] hist nh nsaved "edit" "" 0 {} 0 fenv execs
+						with {nsaved} = { [if [eq hidx [length hist]] { return buf } else { return saved }] } {
+							with {nh} = { [hist_prev_match hist nsaved [- hidx 1]] } {
+								if [lt nh 0] {
+									lined_loop prompt_str buf cur hist hidx nsaved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+								} else {
+									with {hb} = { [lindex hist nh] } {
+										lined_loop prompt_str hb [byte_len hb] hist nh nsaved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+									}
 								}
 							}
-						} else {
-							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
 						}
 					}
 				} else {
-				if [eq kind "DOWN"] {
+				if [or [eq kind "DOWN"] [eq kind "CTRL_N"]] {
 					if [and [eq mode "popup"] [gt [length cands] 0]] {
 						with {nc} = { [if [lt [+ csel 1] [length cands]] { + csel 1 } else { return 0 }] } {
-							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "popup" "" 0 cands nc killbuf fenv execs cmd_pool
 						}
 					} else {
 						if [lt hidx [length hist]] {
-							with {nh} = { [+ hidx 1] } {
+							with {nh} = { [hist_next_match hist saved [+ hidx 1] [length hist]] } {
 								if [eq nh [length hist]] {
-									lined_loop prompt_str saved [byte_len saved] hist nh saved "edit" "" 0 {} 0 fenv execs
+									lined_loop prompt_str saved [byte_len saved] hist nh saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 								} else {
 									with {hb} = { [lindex hist nh] } {
-										lined_loop prompt_str hb [byte_len hb] hist nh saved "edit" "" 0 {} 0 fenv execs
+										lined_loop prompt_str hb [byte_len hb] hist nh saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 									}
 								}
 							}
 						} else {
-							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					}
 				} else {
-				if [eq kind "LEFT"] {
-					lined_loop prompt_str buf [if [gt cur 0] { - cur 1 } else { return 0 }] hist hidx saved "edit" "" 0 {} 0 fenv execs
+				if [or [eq kind "LEFT"] [eq kind "CTRL_B"]] {
+					lined_loop prompt_str buf [if [gt cur 0] { - cur 1 } else { return 0 }] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 				} else {
-				if [eq kind "RIGHT"] {
+				if [or [eq kind "RIGHT"] [eq kind "CTRL_F"]] {
 					with {blen} = { [byte_len buf] } {
-						lined_loop prompt_str buf [if [lt cur blen] { + cur 1 } else { return blen }] hist hidx saved "edit" "" 0 {} 0 fenv execs
+						if [lt cur blen] {
+							lined_loop prompt_str buf [+ cur 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+						} else {
+							if [gt [byte_len sugg] 0] {
+								with {nbuf} = { [join [list buf sugg] ""] } {
+									lined_loop prompt_str nbuf [byte_len nbuf] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+								}
+							} else {
+								lined_loop prompt_str buf blen hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+							}
+						}
+					}
+				} else {
+				if [eq kind "ALT_LEFT"] {
+					lined_loop prompt_str buf [find_word_prev buf cur] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+				} else {
+				if [eq kind "ALT_RIGHT"] {
+					with {blen} = { [byte_len buf] } {
+						if [lt cur blen] {
+							lined_loop prompt_str buf [find_word_next buf cur] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+						} else {
+							if [gt [byte_len sugg] 0] {
+								with {wn} = { [find_word_next sugg 0] } {
+									with {part} = { [substr sugg 0 wn] } {
+										with {nbuf} = { [join [list buf part] ""] } {
+											lined_loop prompt_str nbuf [byte_len nbuf] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+										}
+									}
+								}
+							} else {
+								lined_loop prompt_str buf blen hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+							}
+						}
 					}
 				} else {
 				if [or [eq kind "HOME"] [eq kind "CTRL_A"]] {
-					lined_loop prompt_str buf 0 hist hidx saved "edit" "" 0 {} 0 fenv execs
+					lined_loop prompt_str buf 0 hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 				} else {
 				if [or [eq kind "END"] [eq kind "CTRL_E"]] {
-					lined_loop prompt_str buf [byte_len buf] hist hidx saved "edit" "" 0 {} 0 fenv execs
+					with {blen} = { [byte_len buf] } {
+						if [and [eq cur blen] [gt [byte_len sugg] 0]] {
+							with {nbuf} = { [join [list buf sugg] ""] } {
+								lined_loop prompt_str nbuf [byte_len nbuf] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+							}
+						} else {
+							lined_loop prompt_str buf blen hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+						}
+					}
 				} else {
 				if [eq kind "CTRL_K"] {
-					lined_loop prompt_str [substr buf 0 cur] cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+					with {blen} = { [byte_len buf] } {
+						with {killed} = { [substr buf cur [- blen cur]] } {
+							lined_loop prompt_str [substr buf 0 cur] cur hist hidx saved "edit" "" 0 {} 0 killed fenv execs cmd_pool
+						}
+					}
 				} else {
 				if [eq kind "CTRL_U"] {
 					with {blen} = { [byte_len buf] } {
-						lined_loop prompt_str [substr buf cur [- blen cur]] 0 hist hidx saved "edit" "" 0 {} 0 fenv execs
+						with {killed} = { [substr buf 0 cur] } {
+							lined_loop prompt_str [substr buf cur [- blen cur]] 0 hist hidx saved "edit" "" 0 {} 0 killed fenv execs cmd_pool
+						}
 					}
 				} else {
-				if [eq kind "CTRL_W"] {
-					with {ws blen} = { [find_word_start buf cur] [byte_len buf] } {
-						lined_loop prompt_str [join [list [substr buf 0 ws] [substr buf cur [- blen cur]]] ""] ws hist hidx saved "edit" "" 0 {} 0 fenv execs
+				if [or [eq kind "CTRL_W"] [eq kind "ALT_BACKSPACE"]] {
+					with {ws blen} = { [find_word_prev buf cur] [byte_len buf] } {
+						with {killed} = { [substr buf ws [- cur ws]] } {
+							lined_loop prompt_str [join [list [substr buf 0 ws] [substr buf cur [- blen cur]]] ""] ws hist hidx saved "edit" "" 0 {} 0 killed fenv execs cmd_pool
+						}
+					}
+				} else {
+				if [eq kind "ALT_D"] {
+					with {wn blen} = { [find_word_next buf cur] [byte_len buf] } {
+						with {killed} = { [substr buf cur [- wn cur]] } {
+							lined_loop prompt_str [join [list [substr buf 0 cur] [substr buf wn [- blen wn]]] ""] cur hist hidx saved "edit" "" 0 {} 0 killed fenv execs cmd_pool
+						}
+					}
+				} else {
+				if [eq kind "CTRL_Y"] {
+					with {blen klen} = { [byte_len buf] [byte_len killbuf] } {
+						with {nbuf} = { [join [list [substr buf 0 cur] killbuf [substr buf cur [- blen cur]]] ""] } {
+							lined_loop prompt_str nbuf [+ cur klen] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
+						}
 					}
 				} else {
 				if [eq kind "BACKSPACE"] {
 					if [gt cur 0] {
 						with {blen} = { [byte_len buf] } {
-							lined_loop prompt_str [join [list [substr buf 0 [- cur 1]] [substr buf cur [- blen cur]]] ""] [- cur 1] hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str [join [list [substr buf 0 [- cur 1]] [substr buf cur [- blen cur]]] ""] [- cur 1] hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					} else {
-						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+						lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 					}
 				} else {
 				if [eq kind "DELETE"] {
 					with {blen} = { [byte_len buf] } {
 						if [lt cur blen] {
-							lined_loop prompt_str [join [list [substr buf 0 cur] [substr buf [+ cur 1] [- blen [+ cur 1]]]] ""] cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str [join [list [substr buf 0 cur] [substr buf [+ cur 1] [- blen [+ cur 1]]]] ""] cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						} else {
-							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str buf cur hist hidx saved "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					}
 				} else {
 				if [eq kind "CHAR"] {
 					with {blen} = { [byte_len buf] } {
 						with {nbuf} = { [join [list [substr buf 0 cur] ch [substr buf cur [- blen cur]]] ""] } {
-							lined_loop prompt_str nbuf [+ cur [byte_len ch]] hist hidx saved "edit" "" 0 {} 0 fenv execs
+							lined_loop prompt_str nbuf [+ cur [byte_len ch]] hist [length hist] "" "edit" "" 0 {} 0 killbuf fenv execs cmd_pool
 						}
 					}
 				} else {
-					lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel fenv execs
-				}}}}}}}}}}}}}}}}}}}}}}}
+					lined_loop prompt_str buf cur hist hidx saved mode "" 0 cands csel killbuf fenv execs cmd_pool
+				}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
 				}
 			}
 		}
@@ -1301,9 +1685,11 @@ func lined_loop {prompt_str buf cur hist hidx saved mode search_q search_off can
 
 func read_line_interactive {prompt_str hist fenv execs |
 	if [eq [tty-raw-enter] 1] {
-		with {r} = { [lined_loop prompt_str "" 0 hist [length hist] "" "edit" "" 0 {} 0 fenv execs] } {
-			tty-raw-exit
-			return r
+		with {cmd_pool} = { [merge2 [merge2 [builtin_names_list] [collect_fenv_names fenv 0 [length fenv] {}]] execs] } {
+			with {r} = { [lined_loop prompt_str "" 0 hist [length hist] "" "edit" "" 0 {} 0 "" fenv execs cmd_pool] } {
+				tty-raw-exit
+				return r
+			}
 		}
 	} else {
 		put prompt_str
@@ -1391,20 +1777,60 @@ func load_xshrc {fenv |
 	}
 }
 
+func short_cwd {|
+	with {d h} = { [cwd] [getenv "HOME"] } {
+		if [eq h ""] { return d } else {
+			if [eq d h] { return "~" } else {
+				if [starts_with d [join [list h "/"] ""]] {
+					with {hl dl} = { [byte_len h] [byte_len d] } {
+						join [list "~" [substr d hl [- dl hl]]] ""
+					}
+				} else { return d }
+			}
+		}
+	}
+}
+
+func parent_dir_of {d |
+	with {sl} = { [last_slash d] } {
+		if [lt sl 1] { return "" } else { substr d 0 sl }
+	}
+}
+
+func git_branch_loop {dir depth |
+	if [or [eq dir ""] [eq depth 0]] { return "" } else {
+		with {hf} = { [join [list dir "/.git/HEAD"] ""] } {
+			if [file-exists? hf] {
+				with {txt} = { [trimRight [loadfile hf]] } {
+					if [starts_with txt "ref: refs/heads/"] {
+						substr txt 16 [- [byte_len txt] 16]
+					} else {
+						if [gt [byte_len txt] 7] { substr txt 0 7 } else { return txt }
+					}
+				}
+			} else {
+				git_branch_loop [parent_dir_of dir] [- depth 1]
+			}
+		}
+	}
+}
+
 func compute_prompt {fenv |
-	with {plu} = { [env_get fenv "__prompt__" 0] } {
+	with {plu esc} = { [env_get fenv "__prompt__" 0] [chr 27] } {
 		if [eq [lindex plu 0] 1] {
 			try {
 				lindex [apply_closure [lindex plu 1] {} fenv] 0
 			} { err |
-				join [list [cwd] " » "] ""
+				join [list esc "[1;34m" [short_cwd] esc "[0m " esc "[32m❯" esc "[0m "] ""
 			}
 		} else {
-			with {rc} = { [last-exit-code] } {
-				if [eq rc 0] {
-					join [list [cwd] " » "] ""
-				} else {
-					join [list "✗" rc " " [cwd] " » "] ""
+			with {rc dir br} = { [last-exit-code] [short_cwd] [git_branch_loop [cwd] 8] } {
+				with {br_str} = { [if [eq br ""] { return "" } else { join [list " " esc "[32m(" br ")" esc "[0m"] "" }] } {
+					if [eq rc 0] {
+						join [list esc "[1;34m" dir esc "[0m" br_str " " esc "[32m❯" esc "[0m "] ""
+					} else {
+						join [list esc "[1;34m" dir esc "[0m" br_str " " esc "[1;31m[" rc "] ❯" esc "[0m "] ""
+					}
 				}
 			}
 		}

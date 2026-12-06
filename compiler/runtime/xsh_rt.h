@@ -1675,17 +1675,27 @@ static inline XList xsh_tty_read_key(XCtx *ctx) {
     if (b == 9) return xsh_tty_key_pair(ctx, "TAB", "", 0);
     if (b == 127 || b == 8) return xsh_tty_key_pair(ctx, "BACKSPACE", "", 0);
     if (b == 1) return xsh_tty_key_pair(ctx, "CTRL_A", "", 0);
+    if (b == 2) return xsh_tty_key_pair(ctx, "CTRL_B", "", 0);
     if (b == 3) return xsh_tty_key_pair(ctx, "CTRL_C", "", 0);
     if (b == 4) return xsh_tty_key_pair(ctx, "CTRL_D", "", 0);
     if (b == 5) return xsh_tty_key_pair(ctx, "CTRL_E", "", 0);
+    if (b == 6) return xsh_tty_key_pair(ctx, "CTRL_F", "", 0);
     if (b == 7) return xsh_tty_key_pair(ctx, "CTRL_G", "", 0);
     if (b == 11) return xsh_tty_key_pair(ctx, "CTRL_K", "", 0);
+    if (b == 12) return xsh_tty_key_pair(ctx, "CTRL_L", "", 0);
+    if (b == 14) return xsh_tty_key_pair(ctx, "CTRL_N", "", 0);
+    if (b == 16) return xsh_tty_key_pair(ctx, "CTRL_P", "", 0);
     if (b == 18) return xsh_tty_key_pair(ctx, "CTRL_R", "", 0);
     if (b == 21) return xsh_tty_key_pair(ctx, "CTRL_U", "", 0);
     if (b == 23) return xsh_tty_key_pair(ctx, "CTRL_W", "", 0);
+    if (b == 25) return xsh_tty_key_pair(ctx, "CTRL_Y", "", 0);
     if (b == 27) {
         unsigned char seq[8];
         if (!xsh_tty_read_byte_timeout(30, &seq[0])) return xsh_tty_key_pair(ctx, "ESC", "", 0);
+        if (seq[0] == 'b' || seq[0] == 'B') return xsh_tty_key_pair(ctx, "ALT_LEFT", "", 0);
+        if (seq[0] == 'f' || seq[0] == 'F') return xsh_tty_key_pair(ctx, "ALT_RIGHT", "", 0);
+        if (seq[0] == 'd' || seq[0] == 'D') return xsh_tty_key_pair(ctx, "ALT_D", "", 0);
+        if (seq[0] == 127 || seq[0] == 8) return xsh_tty_key_pair(ctx, "ALT_BACKSPACE", "", 0);
         if (seq[0] == '[') {
             if (!xsh_tty_read_byte_timeout(30, &seq[1])) return xsh_tty_key_pair(ctx, "ESC", "", 0);
             if (seq[1] == 'A') return xsh_tty_key_pair(ctx, "UP", "", 0);
@@ -1694,9 +1704,22 @@ static inline XList xsh_tty_read_key(XCtx *ctx) {
             if (seq[1] == 'D') return xsh_tty_key_pair(ctx, "LEFT", "", 0);
             if (seq[1] == 'H') return xsh_tty_key_pair(ctx, "HOME", "", 0);
             if (seq[1] == 'F') return xsh_tty_key_pair(ctx, "END", "", 0);
+            if (seq[1] == 'Z') return xsh_tty_key_pair(ctx, "BTAB", "", 0);
             if (seq[1] >= '0' && seq[1] <= '9') {
-                unsigned char s2 = 0, s3 = 0;
+                unsigned char s2 = 0, s3 = 0, s4 = 0;
                 if (!xsh_tty_read_byte_timeout(30, &s2)) return xsh_tty_key_pair(ctx, "ESC", "", 0);
+                if (s2 == ';') {
+                    /* Modified arrow keys: ESC [ 1 ; <mod> <dir> (e.g. Option/Ctrl + Left/Right) */
+                    if (xsh_tty_read_byte_timeout(30, &s3) && xsh_tty_read_byte_timeout(30, &s4)) {
+                        if (s4 == 'C') return xsh_tty_key_pair(ctx, "ALT_RIGHT", "", 0);
+                        if (s4 == 'D') return xsh_tty_key_pair(ctx, "ALT_LEFT", "", 0);
+                        if (s4 == 'A') return xsh_tty_key_pair(ctx, "UP", "", 0);
+                        if (s4 == 'B') return xsh_tty_key_pair(ctx, "DOWN", "", 0);
+                        if (s4 == 'H') return xsh_tty_key_pair(ctx, "HOME", "", 0);
+                        if (s4 == 'F') return xsh_tty_key_pair(ctx, "END", "", 0);
+                    }
+                    return xsh_tty_key_pair(ctx, "ESC", "", 0);
+                }
                 if (s2 == '~') {
                     if (seq[1] == '3') return xsh_tty_key_pair(ctx, "DELETE", "", 0);
                     if (seq[1] == '5') return xsh_tty_key_pair(ctx, "PGUP", "", 0);

@@ -456,16 +456,7 @@ func json-decode {s |
 	}
 }
 
-/* Default prompt: the current directory, then ` » ` — but if the last
-   command failed, its exit code is shown first (e.g. ` ✗1 » `). The
-   lambda runs each time a line is read, so last-exit-code is current.
-   Override in ~/.xshrc with another `prompt { | … }` call. */
-prompt { |
-	if [eq [last-exit-code] 0] {
-		join [list [cwd] " » "] ""
-	} else {
-		join [list [cwd] " ✗" [last-exit-code] " » "] ""
-	}
-}
+/* The default fish-style prompt (~/dir (branch) ❯ ) is built into xsh.
+   Override it in ~/.xshrc with `prompt { | ... }`. */
 
 /*done */
