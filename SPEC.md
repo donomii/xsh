@@ -462,6 +462,30 @@ compact and deterministic: elements retain source order and no insignificant
 whitespace is emitted.
 
 
+## Execution model: `xsh` vs `xshc`
+
+XSH has two execution engines in this repository:
+
+- **`xsh`** ([selfhost/xsh_interp.xsh](selfhost/xsh_interp.xsh)) — the interactive shell and interpreter.
+- **`xshc`** ([selfhost/xshc.xsh](selfhost/xshc.xsh)) — the self-hosted ahead-of-time compiler, with a C11 backend ([compiler/runtime/xsh_rt.h](compiler/runtime/xsh_rt.h)) and a zero-dependency Rust `std` backend ([compiler/runtime/xsh_rt.rs](compiler/runtime/xsh_rt.rs), invoked via `-rs` / `-emit-rs`).
+
+The interactive `xsh` binary is itself produced by compiling `selfhost/xsh_interp.xsh` with `xshc`. Both engines implement the same source syntax and core value semantics, but their execution models differ in several deliberate ways:
+
+| Aspect | `xsh` (Interpreter) | `xshc` (AOT Compiler) |
+|---|---|---|
+| **Evaluation mechanism** | Parses source into a homoiconic AST and recursively evaluates statements and `[...]` sub-expressions at runtime (`eval_stmt`, `eval_expr`). | Lexes and parses once at compile time, lowers the AST directly to C11 or Rust source, and compiles to a native binary (`clang -O2` or `rustc -O`). |
+| **Lexical binding (`func`, `with`, lambdas)** | Conceptual model is hygienic textual substitution with scope barriers; the self-hosted interpreter realizes this by threading an explicit lexical environment (`env`) and capturing it in first-class closure values. | Compiled directly to native C/Rust local `XVal` variables resolved statically via a compile-time symbol table (`env_lookup`). Zero runtime environment lookup. |
+| **Global variables (`$NAME`, `set`)** | Dynamic process-environment namespace; `$NAME` resolves at evaluation time. | Same: `$NAME` emits a runtime environment lookup (`xsh_getenv_req`), and `set` mutates the process environment. |
+| **Call dispatch & shadowing** | Dynamic lookup on every call: lexical `env` → runtime `fenv` (user `func`/`proc`, able to shadow built-ins and be redefined in the REPL) → built-in → `PATH` external command. | Static lookup at compile time: top-level `func`/`proc` definitions are collected upfront into a static table and emit direct native calls (`fn_<name>(...)`); known built-ins emit direct runtime calls; unknown heads emit external command execution. No runtime function redefinition. |
+| **Recursion & stack** | Each recursive call consumes an interpreter evaluation frame. | **Self-tail-call optimization (TCO)**: tail-position self-recursion through `if`/`else`, `with`, and final statements compiles to a native loop (`goto xsh_tco` in C11, `loop { ... continue; }` in Rust) using O(1) stack space. |
+| **Lambdas & higher-order functions** | First-class runtime closures: lambdas can be stored in lists, returned from functions, passed anywhere, and invoked in call head position. | `map`, `filter`, `fold`, and `foreach` with literal lambda blocks (`{ x \| ... }`) are lowered inline into native loops with zero closure allocation. General first-class closures escaping their call site are an interpreter feature rather than an AOT target. |
+| **Runtime `eval` & REPL** | Full interactive REPL with fish-style autosuggestions, syntax highlighting, history, Tab completion, `try`-guarded line evaluation, and runtime `eval`. | Standalone ahead-of-time executable; no REPL loop unless the compiled program implements one (as `xsh_interp.xsh` does). |
+| **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: per-context arena allocator (`XCtx.arena`) with tail-call live-root compaction (`xsh_tco_live_in` / `xsh_tco_live_out`). **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, and `Rc<Vec<XVal>>` lists for O(1) clones with no arena bookkeeping. |
+| **Error handling (`try`)** | `try { body } { err \| handler }` catches runtime errors as strings; top-level REPL lines are wrapped in `try` so errors never kill the shell. | **C11 backend**: `setjmp`/`longjmp` + `pending_err` unwind to the nearest `try` handler (or `main` exit 1). **Rust backend**: `Result<XVal, String>` with `?` propagation and `match` on `try`. |
+| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust) and POSIX `pipe-exec`, with no guardian daemon. |
+| **Boolean `and` / `or`** | Eager (functions built on `nand` in `stdlib.xsh`); both operands always evaluate. | Eager (operands evaluate before boolean combination); use nested `if` when short-circuiting is needed. |
+
+
 ## Interaction
 
 The shell starts in interactive mode if no script argument is provided.
