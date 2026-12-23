@@ -855,100 +855,93 @@ static inline XList xsh_val_to_xlist(XCtx *ctx, XVal v, XLoc loc, const char *op
     xsh_raise(ctx, loc, "%s: expected a list, got %s", op, xsh_typeof_cstr(v));
 }
 
-static inline XVal xarena_deep_copy_val(XArena *dst, XVal v) {
-    switch (v.tag) {
-    case XTAG_VOID:
-    case XTAG_INT:
-    case XTAG_FLOAT:
-        return v;
-    case XTAG_SYM: {
-        char *p = xarena_strdup(dst, v.as.str ? v.as.str : "", v.len);
-        XVal r = v;
-        r.as.str = p;
-        return r;
-    }
-    case XTAG_STR: {
-        char *p = xarena_strdup(dst, v.as.str ? v.as.str : "", v.len);
-        XVal r = v;
-        r.as.str = p;
-        return r;
-    }
-    case XTAG_INTLIST: {
-        int64_t *items = (int64_t *)xarena_alloc(dst, (size_t)v.len * sizeof(int64_t));
-        if (v.len > 0) memcpy(items, v.as.ilist, (size_t)v.len * sizeof(int64_t));
-        XVal r = v;
-        r.as.ilist = items;
-        return r;
-    }
-    case XTAG_LIST: {
-        XVal * restrict items = (XVal *)xarena_alloc(dst, (size_t)v.len * sizeof(XVal));
-        for (uint32_t i = 0; i < v.len; i++) {
-            items[i] = xarena_deep_copy_val(dst, v.as.list[i]);
-        }
-        XVal r = v;
-        r.as.list = items;
-        return r;
-    }
-    case XTAG_CLOSURE: {
-        if (!v.as.clos) return v;
-        XClosure * restrict nc = (XClosure *)xarena_alloc(dst, sizeof(XClosure));
-        *nc = *v.as.clos;
-        if (nc->n_caps > 0) {
-            XVal * restrict ncaps = (XVal *)xarena_alloc(dst, (size_t)nc->n_caps * sizeof(XVal));
-            for (int i = 0; i < nc->n_caps; i++) {
-                ncaps[i] = xarena_deep_copy_val(dst, v.as.clos->caps[i]);
-            }
-            nc->caps = ncaps;
-        }
-        XVal r = v;
-        r.as.clos = nc;
-        return r;
-    }
-    case XTAG_ERROR: {
-        if (!v.as.err) return v;
-        XError *ne = (XError *)xarena_alloc(dst, sizeof(XError));
-        *ne = *v.as.err;
-        if (ne->msg) ne->msg = xarena_strdup(dst, ne->msg, strlen(ne->msg));
-        XVal r = v;
-        r.as.err = ne;
-        return r;
-    }
-    }
-    return v;
-}
-
-static inline bool xarena_ptr_in_arena(const XArena *a, const void *p) {
-    if (!p || !a->head) return false;
-    const uint8_t *bp = (const uint8_t *)p;
+static inline bool xarena_owns_view(const XArena *a, uintptr_t address, size_t len) {
+    if (!address) return false;
     for (const XArenaChunk *c = a->head; c; c = c->next) {
-        if (bp >= c->data && bp < c->data + c->used) return true;
+        uintptr_t offset = address - (uintptr_t)c->data;
+        if (offset < c->used || (len == 0 && offset == c->used)) return true;
         if (c == a->cur) break;
     }
     return false;
 }
 
+static inline bool xarena_ptr_in_arena(const XArena *a, const void *p) {
+    return xarena_owns_view(a, (uintptr_t)p, 1);
+}
+
+static inline const char *xarena_transfer_cstr(const XArena *from, XArena *to, const char *s) {
+    return xarena_ptr_in_arena(from, s) ? xarena_strdup(to, s, strlen(s)) : s;
+}
+
+static inline XError *xarena_transfer_error(const XArena *from, XArena *to, XError *err) {
+    if (!xarena_ptr_in_arena(from, err)) return err;
+    XError *out = (XError *)xarena_alloc(to, sizeof(XError));
+    *out = *err;
+    out->msg = xarena_transfer_cstr(from, to, err->msg);
+    out->loc.file = xarena_transfer_cstr(from, to, err->loc.file);
+    return out;
+}
+
+/* An immutable container from an older frame cannot contain storage created in this one. */
+static inline XVal xarena_transfer_val(const XArena *from, XArena *to, XVal v) {
+    switch (v.tag) {
+    case XTAG_VOID:
+    case XTAG_INT:
+    case XTAG_FLOAT:
+        break;
+    case XTAG_SYM:
+    case XTAG_STR:
+        if (xarena_owns_view(from, (uintptr_t)v.as.str, v.len)) {
+            v.as.str = v.len ? xarena_strdup(to, v.as.str, v.len) : "";
+        }
+        break;
+    case XTAG_INTLIST:
+        if (!xarena_owns_view(from, (uintptr_t)v.as.ilist, v.len)) break;
+        if (!v.len) {
+            v.as.ilist = NULL;
+        } else {
+            size_t bytes = (size_t)v.len * sizeof(int64_t);
+            int64_t *items = (int64_t *)xarena_alloc(to, bytes);
+            memcpy(items, v.as.ilist, bytes);
+            v.as.ilist = items;
+        }
+        break;
+    case XTAG_LIST:
+        if (!xarena_owns_view(from, (uintptr_t)v.as.list, v.len)) break;
+        if (!v.len) {
+            v.as.list = NULL;
+        } else {
+            XVal *items = (XVal *)xarena_alloc(to, (size_t)v.len * sizeof(XVal));
+            for (uint32_t i = 0; i < v.len; i++) {
+                items[i] = xarena_transfer_val(from, to, v.as.list[i]);
+            }
+            v.as.list = items;
+        }
+        break;
+    case XTAG_CLOSURE:
+        if (xarena_ptr_in_arena(from, v.as.clos)) {
+            XClosure *closure = (XClosure *)xarena_alloc(to, sizeof(XClosure));
+            *closure = *v.as.clos;
+            closure->param_desc = xarena_transfer_cstr(from, to, closure->param_desc);
+            XVal captures = xval_from_xlist((XList){closure->caps, (uint32_t)closure->n_caps});
+            closure->caps = xarena_transfer_val(from, to, captures).as.list;
+            v.as.clos = closure;
+        }
+        break;
+    case XTAG_ERROR:
+        v.as.err = xarena_transfer_error(from, to, v.as.err);
+        break;
+    }
+    return v;
+}
+
 static inline void xarena_step_loop(XCtx * restrict ctx, XVal * restrict live, int n_live) {
     XArena next = {0};
     for (int i = 0; i < n_live; i++) {
-        XVal v = live[i];
-        if (v.tag == XTAG_VOID || v.tag == XTAG_INT || v.tag == XTAG_FLOAT) continue;
-        if ((v.tag == XTAG_STR || v.tag == XTAG_SYM) && !xarena_ptr_in_arena(&ctx->arena, v.as.str)) continue;
-        if (v.tag == XTAG_INTLIST && !xarena_ptr_in_arena(&ctx->arena, v.as.ilist)) continue;
-        live[i] = xarena_deep_copy_val(&next, v);
+        live[i] = xarena_transfer_val(&ctx->arena, &next, live[i]);
     }
     xarena_trash_arena(&ctx->arena);
     ctx->arena = next;
-}
-
-static inline void xarena_finish_err(XCtx * restrict ctx, XArena * restrict caller) {
-    if (ctx->pending_err && xarena_ptr_in_arena(&ctx->arena, ctx->pending_err)) {
-        XError *ne = (XError *)xarena_alloc(caller, sizeof(XError));
-        *ne = *ctx->pending_err;
-        if (ne->msg) ne->msg = xarena_strdup(caller, ne->msg, strlen(ne->msg));
-        ctx->pending_err = ne;
-    }
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
 }
 
 static inline void xarena_finish_void(XCtx * restrict ctx, XArena * restrict caller) {
@@ -956,93 +949,34 @@ static inline void xarena_finish_void(XCtx * restrict ctx, XArena * restrict cal
     ctx->arena = *caller;
 }
 
+static inline void xarena_finish_err(XCtx * restrict ctx, XArena * restrict caller) {
+    ctx->pending_err = xarena_transfer_error(&ctx->arena, caller, ctx->pending_err);
+    xarena_finish_void(ctx, caller);
+}
+
+static inline XVal xarena_finish_val(XCtx * restrict ctx, XArena * restrict caller, XVal v) {
+    if (ctx->arena.head) v = xarena_transfer_val(&ctx->arena, caller, v);
+    xarena_finish_void(ctx, caller);
+    return v;
+}
+
 static inline XStr xarena_finish_str(XCtx * restrict ctx, XArena * restrict caller, XStr s) {
-    if (!ctx->arena.head) {
-        ctx->arena = *caller;
-        return s;
-    }
-    if (s.ptr && s.len > 0 && xarena_ptr_in_arena(&ctx->arena, s.ptr)) {
-        s.ptr = xarena_strdup(caller, s.ptr, s.len);
-    }
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
+    s.ptr = xarena_finish_val(ctx, caller, xval_from_xstr(s)).as.str;
     return s;
 }
 
 static inline XIntList xarena_finish_intlist(XCtx * restrict ctx, XArena * restrict caller, XIntList il) {
-    if (!ctx->arena.head) {
-        ctx->arena = *caller;
-        return il;
-    }
-    if (il.items && il.len > 0 && xarena_ptr_in_arena(&ctx->arena, il.items)) {
-        size_t bytes = (size_t)il.len * sizeof(int64_t);
-        int64_t * restrict dst = (int64_t *)xarena_alloc(caller, bytes);
-        memcpy(dst, il.items, bytes);
-        il.items = dst;
-    }
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
+    il.items = xarena_finish_val(ctx, caller, xval_from_xintlist(il)).as.ilist;
     return il;
 }
 
-static inline XVal xarena_finish_val(XCtx * restrict ctx, XArena * restrict caller, XVal v) {
-    if (!ctx->arena.head) {
-        ctx->arena = *caller;
-        return v;
-    }
-    if (v.tag == XTAG_VOID || v.tag == XTAG_INT || v.tag == XTAG_FLOAT) {
-        xarena_trash_arena(&ctx->arena);
-        ctx->arena = *caller;
-        return v;
-    }
-    if ((v.tag == XTAG_STR || v.tag == XTAG_SYM) &&
-        (!v.as.str || v.len == 0 || !xarena_ptr_in_arena(&ctx->arena, v.as.str))) {
-        xarena_trash_arena(&ctx->arena);
-        ctx->arena = *caller;
-        return v;
-    }
-    if (v.tag == XTAG_INTLIST &&
-        (!v.as.ilist || v.len == 0 || !xarena_ptr_in_arena(&ctx->arena, v.as.ilist))) {
-        xarena_trash_arena(&ctx->arena);
-        ctx->arena = *caller;
-        return v;
-    }
-    XVal out = xarena_deep_copy_val(caller, v);
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
-    return out;
-}
-
 static inline XList xarena_finish_list(XCtx * restrict ctx, XArena * restrict caller, XList l) {
-    if (!ctx->arena.head) {
-        ctx->arena = *caller;
-        return l;
-    }
-    if (!l.items || l.len == 0) {
-        xarena_trash_arena(&ctx->arena);
-        ctx->arena = *caller;
-        return l;
-    }
-    XVal out = xarena_deep_copy_val(caller, xval_from_xlist(l));
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
-    return (XList){out.as.list, out.len};
+    l.items = xarena_finish_val(ctx, caller, xval_from_xlist(l)).as.list;
+    return l;
 }
 
 static inline XClosure *xarena_finish_clos(XCtx * restrict ctx, XArena * restrict caller, XClosure *c) {
-    if (!ctx->arena.head) {
-        ctx->arena = *caller;
-        return c;
-    }
-    if (!c) {
-        xarena_trash_arena(&ctx->arena);
-        ctx->arena = *caller;
-        return c;
-    }
-    XVal out = xarena_deep_copy_val(caller, xval_from_closure(c));
-    xarena_trash_arena(&ctx->arena);
-    ctx->arena = *caller;
-    return out.as.clos;
+    return xarena_finish_val(ctx, caller, xval_from_closure(c)).as.clos;
 }
 
 /* =========================================================================
@@ -1146,6 +1080,45 @@ static inline XVal xsh_lindex(XCtx * restrict ctx, XVal list, XVal idx_val, XLoc
     return list.as.list[idx];
 }
 
+static inline XVal xsh_fold_concat(XCtx *ctx, XVal left, XVal right, XLoc loc) {
+    if (left.tag != XTAG_LIST && left.tag != XTAG_INTLIST)
+        xsh_raise(ctx, loc, "reverse: expected a list, got %s", xsh_typeof_cstr(left));
+    if (!left.len) return right;
+    if (right.tag != XTAG_LIST && right.tag != XTAG_INTLIST)
+        xsh_raise(ctx, loc, "cons: second argument must be a list, got %s", xsh_typeof_cstr(right));
+    uint64_t total = (uint64_t)left.len + right.len;
+    if (total > UINT32_MAX || total > (SIZE_MAX - sizeof(XArenaChunk) - 7) / sizeof(XVal))
+        xsh_raise(ctx, loc, "cons: combined list length %llu is too large", (unsigned long long)total);
+    uint32_t n = (uint32_t)total;
+
+    // Repeated cons onto an integer list keeps its trailing integers packed until the first noninteger.
+    uint32_t boxed = left.len;
+    if (right.tag == XTAG_INTLIST) {
+        boxed = left.tag == XTAG_INTLIST ? 0 : left.len;
+        while (boxed && left.as.list[boxed - 1].tag == XTAG_INT) boxed--;
+        if (!boxed) {
+            int64_t *items = xarena_alloc(&ctx->arena, (size_t)n * sizeof(*items));
+            if (left.tag == XTAG_INTLIST) memcpy(items, left.as.ilist, (size_t)left.len * sizeof(*items));
+            else for (uint32_t i = 0; i < left.len; i++) items[i] = left.as.list[i].as.i;
+            if (right.len) memcpy(items + left.len, right.as.ilist, (size_t)right.len * sizeof(*items));
+            return xval_from_xintlist((XIntList){items, n});
+        }
+    }
+    XVal *items = xarena_alloc(&ctx->arena, (size_t)n * sizeof(*items));
+    if (left.tag == XTAG_LIST) {
+        memcpy(items, left.as.list, (size_t)boxed * sizeof(*items));
+        for (uint32_t i = boxed; i < left.len; i++) items[i] = xval_int(left.as.list[i].as.i);
+    } else {
+        for (uint32_t i = 0; i < left.len; i++) items[i] = xval_int(left.as.ilist[i]);
+    }
+    if (right.tag == XTAG_INTLIST) {
+        for (uint32_t i = 0; i < right.len; i++) items[left.len + i] = xval_int(right.as.ilist[i]);
+    } else if (right.len) {
+        memcpy(items + left.len, right.as.list, (size_t)right.len * sizeof(*items));
+    }
+    return xval_from_xlist((XList){items, n});
+}
+
 static inline XVal xsh_lset(XCtx * restrict ctx, XVal list, XVal idx_val, XVal data, XLoc loc) {
     if (list.tag != XTAG_LIST && list.tag != XTAG_INTLIST) {
         xsh_raise(ctx, loc, "lset: expected a list, got %s", xsh_typeof_cstr(list));
@@ -1184,6 +1157,7 @@ static inline XVal xsh_lrange(XCtx * restrict ctx, XVal list, XVal start_v, XVal
         xsh_raise(ctx, loc, "lrange: bounds [%lld:%lld] out of range for list of length %lld", (long long)s, (long long)e, (long long)llen);
     }
     uint32_t n = (uint32_t)(e - s);
+    if (llen == 0) return list;
     if (list.tag == XTAG_INTLIST) {
         return xval_from_xintlist((XIntList){list.as.ilist + s, n});
     }
@@ -1541,6 +1515,27 @@ static inline XStr xsh_substr(XCtx *ctx, XStr s, int64_t start, int64_t len) {
     if ((uint64_t)start >= (uint64_t)s.len) return (XStr){"", 0, 0};
     int64_t avail = (int64_t)s.len - start;
     if (len > avail) len = avail;
+    if (len == 1) {
+        static const unsigned char byte_strings[256][2] = {
+            {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}, {12}, {13}, {14}, {15},
+            {16}, {17}, {18}, {19}, {20}, {21}, {22}, {23}, {24}, {25}, {26}, {27}, {28}, {29}, {30}, {31},
+            {32}, {33}, {34}, {35}, {36}, {37}, {38}, {39}, {40}, {41}, {42}, {43}, {44}, {45}, {46}, {47},
+            {48}, {49}, {50}, {51}, {52}, {53}, {54}, {55}, {56}, {57}, {58}, {59}, {60}, {61}, {62}, {63},
+            {64}, {65}, {66}, {67}, {68}, {69}, {70}, {71}, {72}, {73}, {74}, {75}, {76}, {77}, {78}, {79},
+            {80}, {81}, {82}, {83}, {84}, {85}, {86}, {87}, {88}, {89}, {90}, {91}, {92}, {93}, {94}, {95},
+            {96}, {97}, {98}, {99}, {100}, {101}, {102}, {103}, {104}, {105}, {106}, {107}, {108}, {109}, {110}, {111},
+            {112}, {113}, {114}, {115}, {116}, {117}, {118}, {119}, {120}, {121}, {122}, {123}, {124}, {125}, {126}, {127},
+            {128}, {129}, {130}, {131}, {132}, {133}, {134}, {135}, {136}, {137}, {138}, {139}, {140}, {141}, {142}, {143},
+            {144}, {145}, {146}, {147}, {148}, {149}, {150}, {151}, {152}, {153}, {154}, {155}, {156}, {157}, {158}, {159},
+            {160}, {161}, {162}, {163}, {164}, {165}, {166}, {167}, {168}, {169}, {170}, {171}, {172}, {173}, {174}, {175},
+            {176}, {177}, {178}, {179}, {180}, {181}, {182}, {183}, {184}, {185}, {186}, {187}, {188}, {189}, {190}, {191},
+            {192}, {193}, {194}, {195}, {196}, {197}, {198}, {199}, {200}, {201}, {202}, {203}, {204}, {205}, {206}, {207},
+            {208}, {209}, {210}, {211}, {212}, {213}, {214}, {215}, {216}, {217}, {218}, {219}, {220}, {221}, {222}, {223},
+            {224}, {225}, {226}, {227}, {228}, {229}, {230}, {231}, {232}, {233}, {234}, {235}, {236}, {237}, {238}, {239},
+            {240}, {241}, {242}, {243}, {244}, {245}, {246}, {247}, {248}, {249}, {250}, {251}, {252}, {253}, {254}, {255},
+        };
+        return (XStr){(const char *)byte_strings[(unsigned char)s.ptr[start]], 1, 0};
+    }
     char *dst = xarena_strdup(&ctx->arena, s.ptr + start, (size_t)len);
     return (XStr){dst, (uint32_t)len, 0};
 }
@@ -3300,24 +3295,48 @@ static inline XVal xsh_pipe_exec_list(XCtx *ctx, XList stages, bool capture, XLo
     return xval_void();
 }
 
+static inline XVal xsh_int_add(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "+") + xsh_val_to_int64(ctx, b, loc, "+"));
+}
+
+static inline XVal xsh_int_sub(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "-") - xsh_val_to_int64(ctx, b, loc, "-"));
+}
+
+static inline XVal xsh_int_mul(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "*") * xsh_val_to_int64(ctx, b, loc, "*"));
+}
+
+static inline XVal xsh_int_div(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    int64_t divisor = xsh_val_to_int64(ctx, b, loc, "/");
+    if (divisor == 0) xsh_raise(ctx, loc, "division by zero");
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "/") / divisor);
+}
+
+static inline XVal xsh_int_gt(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "gt") > xsh_val_to_int64(ctx, b, loc, "gt"));
+}
+
+static inline XVal xsh_int_lt(XCtx *ctx, XVal a, XVal b, XLoc loc) {
+    return xval_int(xsh_val_to_int64(ctx, a, loc, "lt") < xsh_val_to_int64(ctx, b, loc, "lt"));
+}
+
 static inline XVal xsh_call_named_builtin(XCtx *ctx, const char *name, int argc, const XVal *argv, uint8_t mode, XLoc loc) {
     if (strcmp(name, "+") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to +"));
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "+") + xsh_val_to_int64(ctx, argv[1], loc, "+"));
+        return xsh_int_add(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "-") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to -"));
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "-") - xsh_val_to_int64(ctx, argv[1], loc, "-"));
+        return xsh_int_sub(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "*") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to *"));
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "*") * xsh_val_to_int64(ctx, argv[1], loc, "*"));
+        return xsh_int_mul(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "/") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to /"));
-        int64_t b = xsh_val_to_int64(ctx, argv[1], loc, "/");
-        if (b == 0) xsh_raise(ctx, loc, "division by zero");
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "/") / b);
+        return xsh_int_div(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "+.") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to +."));
@@ -3337,11 +3356,11 @@ static inline XVal xsh_call_named_builtin(XCtx *ctx, const char *name, int argc,
     }
     if (strcmp(name, "gt") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to gt"));
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "gt") > xsh_val_to_int64(ctx, argv[1], loc, "gt") ? 1 : 0);
+        return xsh_int_gt(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "lt") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to lt"));
-        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "lt") < xsh_val_to_int64(ctx, argv[1], loc, "lt") ? 1 : 0);
+        return xsh_int_lt(ctx, argv[0], argv[1], loc);
     }
     if (strcmp(name, "gt.") == 0) {
         if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to gt."));
