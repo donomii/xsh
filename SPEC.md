@@ -5,6 +5,15 @@ runtime data share one tree representation. Evaluation is tree rewriting:
 the interpreter recursively reduces subtrees into atoms, then folds them
 into the parent. Not Lisp.
 
+This document specifies the intended language and shell contract. It is not a
+claim that every implementation already conforms. The original Go interpreter
+lives in `donomii/racketprogs/xsh`; this repository contains the self-hosted
+interpreter and compiler. The sections "Comparison with the Go implementation"
+and "Differences between this specification and `xshc`" distinguish observed
+implementation behavior from the contract. In particular, the Go execution,
+embedding and editor APIs described below are not APIs exported by the
+self-hosted interpreter.
+
 The language aims to be pleasant to debug and introspect. Every node in the
 program tree carries its source file, line, and column.
 
@@ -480,6 +489,81 @@ compact and deterministic: elements retain source order and no insignificant
 whitespace is emitted.
 
 
+## Comparison with the Go implementation
+
+The reference reviewed here is [`donomii/racketprogs` at
+`a5a31e8a80099a543720b13d090fbe43cfdcf765`][go-revision], the repository HEAD
+when this comparison was made. It is the older Go implementation, not the
+self-hosted `xsh` binary built by this repository. The findings below come from
+source inspection; they are not claims that the Go CLI passed the tests in
+this repository. A direct `GO111MODULE=off go test ./xsh ./autoparser` could
+compile `autoparser`, but could not build `xsh` without its unvendored
+`github.com/donomii/goof` and `github.com/pterm/pterm` dependencies. The checkout
+uses relative imports and has no `xsh/go.mod`.
+
+**Shared design and implementation boundaries**
+
+The Go [evaluator][go-evaluator] implements `treeReduce`, `eval`,
+`blockReduce`, argument substitution and `ScopeBarrier` directly. Brace lists
+are left unevaluated, bracket calls reduce before their enclosing call, and
+`func`/`proc` definitions are installed dynamically. Named functions are looked
+up before built-ins; redefining one replaces its map entry. `return` and `id`
+are identities, not early exits. `$NAME` is resolved when its node is reduced,
+so an unevaluated function body reads the value at call time. The self-hosted
+interpreter instead uses explicit environments and closure values; shared
+syntax does not establish identical scoping or error behavior.
+
+| Contract or feature | Go implementation at the reference revision |
+|---|---|
+| String escapes and comments | [The parser][go-parser] removes a backslash before the next character, so `"\n"` contains `n`. It recognizes `#` comments, but `ParseXSH` does not install a `/* … */` comment rule. `Stringify` also prints `Found string: …` diagnostics to stdout. |
+| No variable expansion in quoted strings | `treeReduce` checks `S(v)` for a leading `$` without checking whether the node was quoted. Thus a whole quoted value beginning with `$` is also treated as a variable reference; this is not interpolation within arbitrary text. |
+| Numbers retain their spelling | Bare numbers remain raw text until an operation converts them. `010` is not an octal literal. [Integer conversion][go-converters] uses decimal `strconv.Atoi`, with host-sized `int`, and ignores its error; floating conversion also ignores errors. |
+| Strict arithmetic and conditions | Invalid integer text such as `1.5` converts to zero, so `[+ 1.5 2]` produces `2`. Integer division by zero panics. `if` uses the same unchecked integer conversion, so non-numeric conditions are false. These are not recoverable language error values. |
+| `if` requires `else` | A two-argument `if` is accepted. A false condition without an else returns void and emits a warning. `when` is not provided. |
+| Structural `eq` | [The built-in][go-builtins] compares `S(a)` and `S(b)` only. Ordinary brace lists have empty string/raw fields, so distinct lists such as `{a}` and `{b}` compare equal. |
+| Boolean and floating results | `nand` is false only when both operands have the exact text `1`; `[nand 2 2]` is `1`. Floating results use Go's `%v` formatting, including `0.30000000000000004` for `[+. 0.1 0.2]`. |
+| Named and anonymous varargs | Named `func`/`proc` calls collect a trailing `rest ...` parameter into a list. Direct lambda calls only check exact parameter count and do not implement that collection. Arity failures can exit the process; `ReplaceArg` itself panics on unequal counts. |
+| Hygienic substitution and `eval` | Substitution marks copied arguments with scope barriers, and reduction stops at a barrier. `RunTree` does not remove those barriers, so source inspection does not establish the contract that literal and substituted trees always behave alike under `eval`. `checkArgs` also rejects overlapping nested lambda parameter names by exiting. |
+| Type signatures and `typeof` | Built-in signatures check arity, but type mismatches only warn and execution continues. The `type` built-in calls `SetType(s, f, types)` with `f == "type"`, so it overwrites the signature for `type`, not the named target. There is no `typeof` built-in. Internal `typeOf` calls both raw words and nonempty quoted values `string`, and empty quoted text falls through to `void`. |
+| String-only globals and unset variables | `set` uses `S(value)` without rejecting lists, so a normal brace list stores an empty string. A missing variable exits 1; an empty environment variable also counts as missing unless present in `State.Globals`. |
+| String/list `length` and `empty?` | Signatures expect lists. `length` counts `Node.List`, so a string yields zero after a type warning. `empty?` treats every node with a nil list, including a nonempty string, as empty. |
+| Checked list bounds | `lindex`, `lset` and `lrange` directly index/slice Go arrays. Out-of-range access panics. `lrange` supports `start` and exclusive `end`; `lset` mutates the list's backing slice. |
+| `join` rejects nested lists | `ListToStrings` detects a nested list, but `join` discards its error and joins the returned nil slice, yielding an empty string. |
+| Standard library | [The Go stdlib][go-stdlib] provides `map`, `fold`, `reverse`, `range` and Boolean helpers. It lacks `filter`, dicts, string-find/replace and JSON encode/decode. Its `map` only stops at length one, so an empty input reaches an out-of-range `lindex`. |
+| `TreeToJson` produces valid JSON | The Go serializer manually concatenates values, omits commas and does not correctly escape strings. Its output is not the JSON contract above. |
+
+**Processes, interactive use and embedding**
+
+| Contract or feature | Go implementation at the reference revision |
+|---|---|
+| Captured `{exit-code stdout stderr}` | `runWithGuardianCapture` returns one stdout string; the external-command fallback wraps it as a string node. There is no result triple. On Unix, the [guardian][go-guardian] noninteractive path prints the capture and exits 0 even when the child call reports an error. Interpreter-side launch errors can exit 1. |
+| Statement-position PTY and disconnected stdin | `ShellEval` selects interactive execution at the appropriate reduction level; file execution uses `Eval` and capture mode. The [Unix PTY helper][go-pty] puts the terminal in raw mode and copies stdin to the child. There is no specified scrollback-pane routing or disconnected-input policy. `run` uses the interactive guardian path. |
+| List arguments splice into external argv | `ListToStrings(command)` rejects list arguments; the fallback logs the conversion error and returns void. It does not flatten lists into argv. |
+| Shell and process vocabulary | `run`, `cd`, `..`, `shell` and `sleep` exist. `pipe`, `glob`, `files`, `cwd`, `pwd`, `dirs`, `prompt`, `now`, `hostname`, `user`, `clear`, `last-exit-code`, `background`, `jobs`, `wait`, `follow`, `kill`, `stop`, `cont`, `bg` and `fg` have no built-in or stdlib definition. Such names fall through to external-command lookup; a system program with the same name does not implement the specified xsh contract. Auto-cd is absent. |
+| Startup and script paths | [The CLI][go-cli] loads its embedded stdlib and evaluates the supplied filename directly. It does not set `XSH_SCRIPT_DIR` or load `.xshrc`. `run-tests.xsh` and `cross-build.xsh` are absent from this Go checkout as well as this repository. |
+| Interactive completion | The Go CLI uses `lined`, history and completion callbacks. Its TAB handler inserts a completion immediately, F5 recomputes completion, and F2 has an empty handler; it does not implement the popup engagement and key contract in the Interaction section. |
+| Platform guarantees | Both Linux and Darwin have PTY helpers. The guardian's Windows branch uses a different raw-console/start path; the described post-start console-ignore policy is not implemented here. These source observations do not verify Windows console behavior or cross-buildability. |
+| Evaluation server | There is no `start-eval-server` definition or HTTP evaluation endpoint in the Go xsh sources. |
+| Go embedding | `New`, `Eval`, `Parse`, `RunTree` and `State.ExtraBuiltins` exist. The extra-built-ins callback runs after named-function lookup but **before** ordinary built-ins, so it can intercept built-in names as well as external fallback. |
+| C embedding contract | [The Go C bridge][go-bridge] exports only `XshInit` and `XshEval`, using one global state pointer. It has no `XshLastError`, `XshFree`, `XshClose`, mutex or panic recovery; evaluating before initialization panics. Returned `C.CString` allocations have no exported release helper. The safer interface described below is a target contract, not this bridge's current ABI. |
+
+The comparison records compatibility gaps; it does not redefine the intended
+contract to preserve accidental Go behavior. In particular, Go's permissive
+numeric conversion, list equality and process exits should not be used as
+conformance expectations for the compiler.
+
+[go-revision]: https://github.com/donomii/racketprogs/tree/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh
+[go-evaluator]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/main.go
+[go-builtins]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/builtins.go
+[go-converters]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/typeconverters.go
+[go-parser]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/autoparser/main.go
+[go-stdlib]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/stdlib.xsh
+[go-guardian]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xshguardian/main.go
+[go-pty]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xshguardian/platform_darwin.go
+[go-cli]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xsh/main.go
+[go-bridge]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/libxsh/libxsh.go
+
+
 ## Execution model: `xsh` vs `xshc`
 
 XSH has two execution engines in this repository:
@@ -500,7 +584,7 @@ The interactive `xsh` binary is itself produced by compiling `selfhost/xsh_inter
 | **Runtime `eval` & REPL** | Full interactive REPL with fish-style autosuggestions, syntax highlighting, history, Tab completion, `try`-guarded line evaluation, and runtime `eval`. | Standalone ahead-of-time executable; no REPL loop unless the compiled program implements one (as `xsh_interp.xsh` does). |
 | **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: per-context arena allocator (`XCtx.arena`) with tail-call live-root compaction (`xsh_tco_live_in` / `xsh_tco_live_out`). **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, and `Rc<Vec<XVal>>` lists for O(1) clones with no arena bookkeeping. |
 | **Error handling (`try`)** | `try { body } { err \| handler }` catches runtime errors as strings; top-level REPL lines are wrapped in `try` so errors never kill the shell. | **C11 backend**: `setjmp`/`longjmp` + `pending_err` unwind to the nearest `try` handler (or `main` exit 1). **Rust backend**: `Result<XVal, String>` with `?` propagation and `match` on `try`. |
-| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust), with no guardian daemon. `pipe` itself is not compiled. |
+| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust), without the guardian for ordinary external calls. The C runtime's `run` built-in uses `xshguardian`. `pipe` itself is not compiled. |
 | **Boolean `and` / `or`** | Eager (functions built on `nand` in `stdlib.xsh`); both operands always evaluate. | Eager (operands evaluate before boolean combination); use nested `if` when short-circuiting is needed. |
 
 In C-compiled programs, a function passes small values directly and larger immutable values by pointer.
@@ -537,7 +621,7 @@ Each entry was checked by compiling and running a small program on both backends
 | `typeof` of a lambda is `lambda`. | `list` | `list` |
 | A number keeps its text. | Leading zeros mean octal: `010` prints `8` and `02134` prints `1116`. `-0` prints `0`. | Leading zeros are dropped: `010` prints `10`. `-0` prints `0`. |
 | A bare number may have any size. | One outside the signed 64-bit range fails to build. | Same as C11. |
-| Reading an unset variable is an error that does not end the interpreter. | Ends the program with exit code 1 and a message. | Gives an empty string and no error. |
+| Reading an unset variable is an error that does not end the interpreter. | Raises a catchable error; without `try`, ends the program with exit code 1 and a message. | Gives an empty string and no error. |
 | `set` accepts only a string value. | Matches. | Accepts a list and stores its printed text. |
 | Not specified: `puts` of void. | Prints `void`. | Prints nothing. |
 
