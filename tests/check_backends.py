@@ -35,15 +35,18 @@ def main():
     shutil.copy2(WORK / "xshc", ROOT / "xshc")
     run("./xshc", "-o", "xsh", "selfhost/xsh_interp.xsh")
     stdlib = (ROOT / "stdlib.xsh").read_text()
-    stdlib = stdlib[: stdlib.index("\nprompt {") + 1]
-    stdlib = stdlib[: stdlib.rindex("/* Default prompt:")]
     failed = False
     for test in sys.argv[1:]:
         name = pathlib.Path(test).stem
         compiled = WORK / f"{name}.xsh"
         compiled.write_text(stdlib.replace("type lines string list\n", "") + (ROOT / test).read_text())
-        run("./xshc", "-o", str(WORK / f"{name}_c"), str(compiled))
-        run("./xshc", "-rs", "-o", str(WORK / f"{name}_rs"), str(compiled))
+        output("./xshc", "-o", str(WORK / f"{name}_c"), str(compiled))
+        output("./xshc", "-rs", "-o", str(WORK / f"{name}_rs"), str(compiled))
+        if "./xshc" in ERRORS:
+            print(f"{name:14} build  {ERRORS.pop('./xshc')}")
+            failed = True
+        if not (WORK / f"{name}_c").exists() or not (WORK / f"{name}_rs").exists():
+            continue
         results = {
             "interp": output("./xsh", test),
             "c": output(str(WORK / f"{name}_c")),

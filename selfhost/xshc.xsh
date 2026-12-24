@@ -193,10 +193,11 @@ func scan_sym_end {src pos |
 	}
 }
 
+# Returns up to 500 tokens and the position after them.
 func lex_loop {src pos acc |
-	with {ch} = { [substr src pos 1] } {
+	with {ch} = { [if [eq [length acc] 500] { id "" } else { substr src pos 1 }] } {
 		if [eq ch ""] {
-			reverse acc
+			list [reverse acc] pos
 		} else {
 			with {c} = { [ord ch] } {
 				if [is_space c] {
@@ -253,22 +254,39 @@ func lex_loop {src pos acc |
 	}
 }
 
+func lex_groups {src pos groups |
+	if [eq [substr src pos 1] ""] { reverse groups } else {
+		with {r} = { [lex_loop src pos {}] } { lex_groups src [lindex r 1] [cons [lindex r 0] groups] }
+	}
+}
+
+# Tokens are kept in groups of 500, because adding to a list copies it.
 func lex {src |
-	lex_loop src 0 {}
+	lex_groups src 0 {}
+}
+
+func token_count {toks |
+	with {n} = { [length toks] } {
+		if [eq n 0] { return 0 } else { + [* 500 [- n 1]] [length [lindex toks [- n 1]]] }
+	}
+}
+
+func token_at {toks pos |
+	with {g} = { [/ pos 500] } { lindex [lindex toks g] [- pos [* 500 g]] }
 }
 
 # === Parser ===
 
 func skip_nls {toks pos n |
 	if [eq pos n] { return pos } else {
-		if [eq [lindex [lindex toks pos] 0] "NL"] {
+		if [eq [lindex [token_at toks pos] 0] "NL"] {
 			skip_nls toks [+ pos 1] n
 		} else { return pos }
 	}
 }
 
 func parse_expr {toks pos n |
-	with {tk} = { [lindex toks pos] } {
+	with {tk} = { [token_at toks pos] } {
 		with {k v} = { [lindex tk 0] [lindex tk 1] } {
 			if [eq k "STR"] {
 				list [list "str" v] [+ pos 1]
@@ -303,7 +321,7 @@ func parse_sub_items {toks pos n acc |
 	if [eq pos n] {
 		list [reverse acc] pos
 	} else {
-		with {k} = { [lindex [lindex toks pos] 0] } {
+		with {k} = { [lindex [token_at toks pos] 0] } {
 			if [eq k "RBRACK"] {
 				list [reverse acc] [+ pos 1]
 			} else {
@@ -323,7 +341,7 @@ func parse_stmt_items {toks pos n end_tok acc |
 	if [eq pos n] {
 		list [reverse acc] pos
 	} else {
-		with {k} = { [lindex [lindex toks pos] 0] } {
+		with {k} = { [lindex [token_at toks pos] 0] } {
 			if [eq k "NL"] {
 				list [reverse acc] [+ pos 1]
 			} else {
@@ -344,7 +362,7 @@ func parse_stmts {toks pos n end_tok acc |
 		if [eq p n] {
 			list [reverse acc] p
 		} else {
-			if [eq [lindex [lindex toks p] 0] end_tok] {
+			if [eq [lindex [token_at toks p] 0] end_tok] {
 				list [reverse acc] [+ p 1]
 			} else {
 				with {sr} = { [parse_stmt_items toks p n end_tok {}] } {
@@ -421,6 +439,70 @@ func extract_sym_names {items i n acc |
 	}
 }
 
+func is_lambda_block {stmts |
+	if [empty? stmts] { return 0 } else { gt [find_pipe_idx [lindex stmts 0] 0 [length [lindex stmts 0]]] -1 }
+}
+
+# Whether a word names a variable in scope or a function of the program.
+func is_bound {name env funcs |
+	or [not [eq [env_lookup env name 0] ""]] [not [eq [lookup_func funcs name 0] -1]]
+}
+
+func names_in_node {acc node |
+	with {k v} = { [lindex node 0] [lindex node 1] } {
+		if [eq k "sym"] { cons v acc } else {
+			if [eq k "sub"] { fold {a n | names_in_node a n} acc v } else {
+				if [eq k "block"] { names_in_stmts acc v } else { return acc }
+			}
+		}
+	}
+}
+
+func names_in_stmts {acc stmts |
+	fold {a items | fold {b n | names_in_node b n} a items} acc stmts
+}
+
+# The outer variables a lambda uses, as {name expression} pairs. Their values are copied into the lambda when it is made.
+func captured_vars {env used params i acc |
+	if [eq i [length env]] {
+		reverse acc
+	} else {
+		with {name} = { [lindex [lindex env i] 0] } {
+			if [and [list_has used name 0] [and [not [list_has params name 0]] [eq [env_lookup acc name 0] ""]]] {
+				captured_vars env used params [+ i 1] [cons [lindex env i] acc]
+			} else {
+				captured_vars env used params [+ i 1] acc
+			}
+		}
+	}
+}
+
+func captures_to_env {caps array i acc |
+	if [eq i [length caps]] { return acc } else {
+		captures_to_env caps array [+ i 1] [cons [list [lindex [lindex caps i] 0] [join [list array "[" i "]"] ""]] acc]
+	}
+}
+
+# Parameter names without the "..." that marks a varargs tail.
+func value_params {params |
+	filter {p | not [eq p "..."]} params
+}
+
+# The arity, variadic and bare-ellipsis fields of a closure.
+func closure_shape {params |
+	with {n variadic} = { [length [value_params params]] [list_has params "..." 0] } {
+		join [list n ", " variadic ", " [if [eq n 0] { return variadic } else { return 0 }]] ""
+	}
+}
+
+func argv_args {i n suffix acc |
+	if [eq i n] {
+		join [reverse acc] ""
+	} else {
+		argv_args [+ i 1] n suffix [cons [join [list ", argv[" i "]" suffix] ""] acc]
+	}
+}
+
 func split_lambda_block {stmts |
 	if [empty? stmts] {
 		list {} {}
@@ -466,20 +548,34 @@ func flatten_block {blk |
 }
 
 # === Code Generator ===
-# State is threaded as {chunks next_id} where chunks is a reversed list of C lines.
+# State is threaded as {chunks next_id lambdas}: the lines of the function being written
+# and the text of the finished lambda functions, both reversed.
 
 func emit_line {st line |
-	list [cons [join [list line [chr 10]] ""] [lindex st 0]] [lindex st 1]
+	list [cons [join [list line [chr 10]] ""] [lindex st 0]] [lindex st 1] [lindex st 2]
+}
+
+func state_text {st | join [reverse [lindex st 0]] "" }
+
+# A state for writing another function, with no lines yet.
+func nested_state {st | list {} [lindex st 1] [lindex st 2] }
+
+func add_function {outer inner |
+	list [cons [state_text inner] [lindex outer 0]] [lindex inner 1] [lindex inner 2]
+}
+
+func add_lambda {outer inner |
+	list [lindex outer 0] [lindex inner 1] [cons [state_text inner] [lindex inner 2]]
 }
 
 func fresh_tmp {st pfx |
 	with {nid} = { [lindex st 1] } {
-		list [join [list "_" pfx "_" nid] ""] [list [lindex st 0] [+ nid 1]]
+		list [join [list "_" pfx "_" nid] ""] [list [lindex st 0] [+ nid 1] [lindex st 2]]
 	}
 }
 
 func is_named_builtin {name |
-	list_has {"+" "-" "*" "/" "+." "-." "*." "/." "gt" "lt" "gt." "lt." "eq" "nand" "puts" "put" "format" "dump" "set" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "split" "join" "chr" "ord" "substr" "trimRight" "glob" "files" "loadfile" "writefile" "argv" "readline" "getenv" "exec-cmd" "try-exec-cmd" "realpath" "file-exists?" "isatty?" "tty-raw-enter" "tty-raw-exit" "tty-size" "tty-read-key" "tty-write" "path-execs" "list-dirs" "mkdir-p" "pipe-exec" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "last-exit-code" "sleep" "exit" "typeof" "run" "background" "jobs" "wait" "follow" "kill" "stop" "cont" "bg" "fg"} name 0
+	list_has {"+" "-" "*" "/" "+." "-." "*." "/." "gt" "lt" "gt." "lt." "eq" "nand" "puts" "put" "format" "dump" "set" "list" "cons" "empty?" "length" "lindex" "lset" "lrange" "split" "join" "chr" "ord" "substr" "trimRight" "glob" "files" "loadfile" "writefile" "argv" "readline" "getenv" "exec-cmd" "try-exec-cmd" "realpath" "file-exists?" "isatty?" "tty-raw-enter" "tty-raw-exit" "tty-size" "tty-read-key" "tty-write" "path-execs" "list-dirs" "mkdir-p" "pipe-exec" "pipe" "map" "filter" "fold" "cd" ".." "cwd" "pwd" "dirs" "clear" "now" "hostname" "user" "last-exit-code" "sleep" "exit" "typeof" "run" "background" "jobs" "wait" "follow" "kill" "stop" "cont" "bg" "fg"} name 0
 }
 
 func emit_expr_list {items i n env funcs cur_fn mode st acc_vars |
@@ -496,7 +592,11 @@ func emit_err_check {st cur_fn |
 	if [eq cur_fn ""] {
 		emit_line st "    if (ctx->pending_err) goto xsh_main_err;"
 	} else {
-		emit_line st "    if (ctx->pending_err) { xarena_finish_err(ctx, &_caller_arena); return xval_void(); }"
+		if [eq cur_fn "{try}"] {
+			emit_line st "    if (ctx->pending_err) xsh_raise_pending(ctx);"
+		} else {
+			emit_line st "    if (ctx->pending_err) { xarena_finish_err(ctx, &_caller_arena); return xval_void(); }"
+		}
 	}
 }
 
@@ -523,6 +623,58 @@ func emit_list_literal {blk env funcs cur_fn st |
 								}
 							}
 						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func emit_params {names i n st |
+	if [eq i n] { return st } else {
+		emit_params names [+ i 1] n [emit_line st [join [list "    XVal v_" [c_ident [lindex names i]] " = argv[" i "];"] ""]]
+	}
+}
+
+# A lambda becomes a C function and a closure value holding copies of the outer variables it uses.
+func emit_lambda {parts env funcs st |
+	with {params body nr} = { [lindex parts 0] [lindex parts 1] [fresh_tmp st "lambda"] } {
+		with {names caps fn outer} = { [value_params params] [captured_vars env [names_in_stmts {} body] params 0 {}] [lindex nr 0] [lindex nr 1] } {
+			with {fields s1} = { [join [list fn ", " [closure_shape params] ", " [length caps] ", " [c_str [join params " "]] ", "] ""] [emit_line [nested_state outer] [join [list "static XVal " fn "(XCtx * restrict ctx, XClosure * restrict clos, uint8_t mode, int argc, const XVal * restrict argv) {"] ""]] } {
+				with {inner_env s2} = { [params_to_env names 0 [length names] [captures_to_env caps "clos->caps" 0 {}]] [emit_params names 0 [length names] s1] } {
+					with {inner} = { [emit_frame body inner_env funcs "{lambda}" names s2] } {
+						if [empty? caps] {
+							list [join [list "xval_from_closure(&" fn "_value)"] ""] [add_lambda outer [emit_line inner [join [list "static XClosure " fn "_value = {" fields "NULL};"] ""]]]
+						} else {
+							emit_closure_value fn fields caps [add_lambda outer inner]
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func emit_closure_value {fn fields caps st |
+	with {vals n} = { [map {c | lindex c 1} caps] [length caps] } {
+		with {s1} = { [emit_line st [join [list "    XVal *" fn "_caps = (XVal *)xarena_alloc(&ctx->arena, " n " * sizeof(XVal));"] ""]] } {
+			with {s2} = { [emit_arr_assigns [join [list fn "_caps"] ""] vals 0 n s1] } {
+				with {s3} = { [emit_line s2 [join [list "    XClosure *" fn "_value = (XClosure *)xarena_alloc(&ctx->arena, sizeof(XClosure));"] ""]] } {
+					list [join [list "xval_from_closure(" fn "_value)"] ""] [emit_line s3 [join [list "    *" fn "_value = (XClosure){" fields fn "_caps};"] ""]]
+				}
+			}
+		}
+	}
+}
+
+# A call gets its own arena; the result is copied to the caller's arena and the call's arena is released.
+func emit_frame {body env funcs cur_fn params st |
+	with {s1} = { [emit_line st "    XArena _caller_arena = ctx->arena;"] } {
+		with {s2} = { [emit_line s1 "    ctx->arena = (XArena){0};"] } {
+			with {s3} = { [emit_line s2 "    for (;;) {"] } {
+				with {s4} = { [emit_tail_block body env funcs cur_fn 0 params s3] } {
+					with {s5} = { [emit_line s4 "    }"] } {
+						emit_line s5 "}"
 					}
 				}
 			}
@@ -575,7 +727,11 @@ func emit_expr {node env funcs cur_fn mode st |
 				}
 			} else {
 				if [eq k "block"] {
-					emit_list_literal node env funcs cur_fn st
+					if [is_lambda_block v] {
+						emit_lambda [split_lambda_block v] env funcs st
+					} else {
+						emit_list_literal node env funcs cur_fn st
+					}
 				} else {
 					if [eq k "sub"] {
 						emit_call_items v env funcs cur_fn 0 0 {} st
@@ -698,63 +854,29 @@ func emit_call_items {items env funcs cur_fn mode is_tail cur_params st |
 												if [eq hv "seq"] {
 													emit_seq rest 0 [length rest] env funcs cur_fn mode st
 												} else {
+													if [is_bound hv env funcs] {
+														emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+													} else {
 													if [eq hv "range"] {
 														emit_range rest env funcs cur_fn st
 													} else {
-														if [eq hv "reverse"] {
-															emit_reverse rest env funcs cur_fn st
-														} else {
-															if [eq hv "and"] {
-																emit_logic_and rest env funcs cur_fn st
-															} else {
-																if [eq hv "or"] {
-																	emit_logic_or rest env funcs cur_fn st
-																} else {
-																	if [eq hv "not"] {
-																		emit_logic_not rest env funcs cur_fn st
-																	} else {
-																		if [eq hv "map"] {
-																			if [eq [length rest] 2] {
-																				if [eq [lindex [lindex rest 0] 0] "block"] {
-																					emit_hof_map rest env funcs cur_fn st
-																				} else {
-																					emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																				}
-																			} else {
-																				emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																			}
-																		} else {
-																			if [eq hv "filter"] {
-																				if [eq [length rest] 2] {
-																					if [eq [lindex [lindex rest 0] 0] "block"] {
-																						emit_hof_filter rest env funcs cur_fn st
-																					} else {
-																						emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																					}
-																				} else {
-																					emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																				}
-																			} else {
-																				if [eq hv "fold"] {
-																					if [eq [length rest] 3] {
-																						if [eq [lindex [lindex rest 0] 0] "block"] {
-																							emit_hof_fold rest env funcs cur_fn st
-																						} else {
-																							emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																						}
-																					} else {
-																						emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																					}
-																				} else {
-																					emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
+													if [eq hv "reverse"] {
+														emit_reverse rest env funcs cur_fn st
+													} else {
+													if [eq hv "and"] {
+														emit_logic_and rest env funcs cur_fn st
+													} else {
+													if [eq hv "or"] {
+														emit_logic_or rest env funcs cur_fn st
+													} else {
+													if [eq hv "not"] {
+														emit_logic_not rest env funcs cur_fn st
+													} else {
+													if [eq hv "fold"] {
+														emit_fold head rest env funcs cur_fn mode st
+													} else {
+														emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+													}}}}}}}
 												}
 											}
 										}
@@ -765,25 +887,29 @@ func emit_call_items {items env funcs cur_fn mode is_tail cur_params st |
 					}
 					}
 				} else {
-					emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+					if [and [eq hk "sub"] [empty? rest]] {
+						emit_expr head env funcs cur_fn 0 st
+					} else {
+						emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+					}
 				}
 			}
 		}
 	}
 }
 
-func is_builtin_eq_condition {node funcs |
+func is_builtin_eq_condition {node env funcs |
 	if [eq [lindex node 0] "sub"] {
 		with {items} = { [lindex node 1] } {
 			if [eq [length items] 3] {
-				and [eq [lindex items 0] {sym eq}] [not [eq [lookup_func funcs "eq" 0] 2]]
+				and [eq [lindex items 0] {sym eq}] [not [is_bound "eq" env funcs]]
 			} else { id 0 }
 		}
 	} else { id 0 }
 }
 
 func emit_condition {node keyword env funcs cur_fn st |
-	if [is_builtin_eq_condition node funcs] {
+	if [is_builtin_eq_condition node env funcs] {
 		with {args} = { [emit_expr_list [lrange [lindex node 1] 1 end] 0 2 env funcs cur_fn 0 st {}] } {
 			with {array} = { [emit_arg_array [lindex args 0] 2 [lindex args 1]] } {
 				with {name} = { [lindex array 0] } {
@@ -915,7 +1041,7 @@ func emit_try {rest env funcs cur_fn mode st |
 																with {s6} = { [emit_line s5 "        ctx->arena = (XArena){0};"] } {
 																	with {s7} = { [emit_line s6 [join [list "        ctx->raise_jmp = &" jb ";"] ""]] } {
 																		with {s8} = { [emit_line s7 [join [list "        if (setjmp(" jb ") == 0) {"] ""]] } {
-																			with {s9} = { [emit_stmts_assign body_stmts 0 [length body_stmts] tr env funcs cur_fn mode s8] } {
+																			with {s9} = { [emit_stmts_assign body_stmts 0 [length body_stmts] tr env funcs "{try}" mode s8] } {
 																				with {s10} = { [emit_line s9 [join [list "            if (ctx->pending_err) { ctx->raise_msg = ctx->pending_err->msg ? ctx->pending_err->msg : \"error\"; ctx->pending_err = NULL; longjmp(" jb ", 1); }"] ""]] } {
 																					with {s11} = { [emit_line s10 [join [list "            ctx->raise_jmp = " jb "_prev;"] ""]] } {
 																						with {s12} = { [emit_line s11 [join [list "            " tr " = xarena_finish_val(ctx, &" ta ", " tr ");"] ""]] } {
@@ -1072,124 +1198,14 @@ func emit_logic_not {rest env funcs cur_fn st |
 	}
 }
 
-func emit_hof_map {rest env funcs cur_fn st |
-	with {lam_parts lr} = { [split_lambda_block [lindex [lindex rest 0] 1]] [emit_expr [lindex rest 1] env funcs cur_fn 0 st] } {
-		with {pnm body lv st1} = { [lindex [lindex lam_parts 0] 0] [lindex lam_parts 1] [lindex lr 0] [lindex lr 1] } {
-			with {t0} = { [fresh_tmp st1 "mr"] } {
-				with {mr st2} = { [lindex t0 0] [lindex t0 1] } {
-					with {t1} = { [fresh_tmp st2 "ml"] } {
-						with {ml st3} = { [lindex t1 0] [lindex t1 1] } {
-							with {t2} = { [fresh_tmp st3 "mo"] } {
-								with {mo st4} = { [lindex t2 0] [lindex t2 1] } {
-									with {t3} = { [fresh_tmp st4 "mi"] } {
-										with {mi st5} = { [lindex t3 0] [lindex t3 1] } {
-											with {t4} = { [fresh_tmp st5 "lv"] } {
-												with {lcv st6} = { [lindex t4 0] [lindex t4 1] } {
-													with {st7} = { [emit_line st6 [join [list "    XVal " mr " = xval_void();"] ""]] } {
-														with {st8} = { [emit_line st7 "    {"] } {
-															with {st9} = { [emit_line st8 [join [list "        const XList " ml " = xsh_val_to_xlist(ctx, " lv ", ((XLoc){\"\", 0, 0}), \"map\");"] ""]] } {
-																with {st10} = { [emit_line st9 [join [list "        const XVal * restrict " ml "_it = " ml ".items;"] ""]] } {
-																	with {st11} = { [emit_line st10 [join [list "        XVal * restrict " mo " = (XVal *)xarena_alloc(&ctx->arena, (size_t)(" ml ".len ? " ml ".len : 1) * sizeof(XVal));"] ""]] } {
-																		with {st12} = { [emit_line st11 [join [list "        for (uint32_t " mi " = 0; " mi " < " ml ".len; " mi "++) {"] ""]] } {
-																			with {st13} = { [emit_line st12 [join [list "            XVal " lcv " = " ml "_it[" mi "];"] ""]] } {
-																				with {st14} = { [emit_stmts_assign body 0 [length body] [join [list mo "[" mi "]"] ""] [cons [list pnm lcv] env] funcs cur_fn 0 st13] } {
-																					with {st15} = { [emit_line st14 "        }"] } {
-																						with {st16} = { [emit_line st15 [join [list "        " mr " = xval_from_xlist((XList){" mo ", " ml ".len});"] ""]] } {
-																							list mr [emit_line st16 "    }"]
-																						}
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-func emit_hof_filter {rest env funcs cur_fn st |
-	with {lam_parts lr} = { [split_lambda_block [lindex [lindex rest 0] 1]] [emit_expr [lindex rest 1] env funcs cur_fn 0 st] } {
-		with {pnm body lv st1} = { [lindex [lindex lam_parts 0] 0] [lindex lam_parts 1] [lindex lr 0] [lindex lr 1] } {
-			with {t0} = { [fresh_tmp st1 "fr"] } {
-				with {fr st2} = { [lindex t0 0] [lindex t0 1] } {
-					with {t1} = { [fresh_tmp st2 "fl"] } {
-						with {fl st3} = { [lindex t1 0] [lindex t1 1] } {
-							with {t2} = { [fresh_tmp st3 "fo"] } {
-								with {fo st4} = { [lindex t2 0] [lindex t2 1] } {
-									with {t3} = { [fresh_tmp st4 "fi"] } {
-										with {fi st5} = { [lindex t3 0] [lindex t3 1] } {
-											with {t4} = { [fresh_tmp st5 "fc"] } {
-												with {fc st6} = { [lindex t4 0] [lindex t4 1] } {
-													with {t5} = { [fresh_tmp st6 "fp"] } {
-														with {fp st7} = { [lindex t5 0] [lindex t5 1] } {
-															with {t6} = { [fresh_tmp st7 "lv"] } {
-																with {lcv st8} = { [lindex t6 0] [lindex t6 1] } {
-																	with {st9} = { [emit_line st8 [join [list "    XVal " fr " = xval_void();"] ""]] } {
-																		with {st10} = { [emit_line st9 "    {"] } {
-																			with {st11} = { [emit_line st10 [join [list "        const XList " fl " = xsh_val_to_xlist(ctx, " lv ", ((XLoc){\"\", 0, 0}), \"filter\");"] ""]] } {
-																				with {st12} = { [emit_line st11 [join [list "        const XVal * restrict " fl "_it = " fl ".items;"] ""]] } {
-																					with {st13} = { [emit_line st12 [join [list "        XVal * restrict " fo " = (XVal *)xarena_alloc(&ctx->arena, (size_t)(" fl ".len ? " fl ".len : 1) * sizeof(XVal));"] ""]] } {
-																						with {st14} = { [emit_line st13 [join [list "        uint32_t " fc " = 0;"] ""]] } {
-																							with {st15} = { [emit_line st14 [join [list "        for (uint32_t " fi " = 0; " fi " < " fl ".len; " fi "++) {"] ""]] } {
-																								with {st16} = { [emit_line st15 [join [list "            XVal " lcv " = " fl "_it[" fi "];"] ""]] } {
-																									with {st17} = { [emit_line st16 [join [list "            XVal " fp " = xval_void();"] ""]] } {
-																										with {st18} = { [emit_stmts_assign body 0 [length body] fp [cons [list pnm lcv] env] funcs cur_fn 0 st17] } {
-																											with {st19} = { [emit_line st18 [join [list "            if (xsh_val_to_int64(ctx, " fp ", ((XLoc){\"\", 0, 0}), \"filter\") != 0) " fo "[" fc "++] = " lcv ";"] ""]] } {
-																												with {st20} = { [emit_line st19 "        }"] } {
-																													with {st21} = { [emit_line st20 [join [list "        " fr " = xval_from_xlist((XList){" fo ", " fc "});"] ""]] } {
-																														list fr [emit_line st21 "    }"]
-																													}
-																												}
-																											}
-																										}
-																									}
-																								}
-																							}
-																						}
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-func fold_concat_source {lam_parts input funcs |
+func fold_concat_source {lam_parts input env funcs |
 	with {params body} = { [lindex lam_parts 0] [lindex lam_parts 1] } {
 		if [and [eq [length params] 2] [eq [lindex input 0] "sub"]] {
 			with {acc item call} = { [lindex params 0] [lindex params 1] [lindex input 1] } {
 				if [and [eq [length call] 2] [not [eq acc item]]] {
 					with {prepend} = { [list {"sym" "cons"} [list "sym" item] [list "sym" acc]] } {
 						if [and [eq [lindex call 0] {"sym" "reverse"}] [eq body [list prepend]]] {
-							if [eq [lookup_func funcs "cons" 0] 2] { return {} } else { lindex call 1 }
+							if [or [is_bound "cons" env funcs] [is_bound "reverse" env funcs]] { return {} } else { lindex call 1 }
 						} else { return {} }
 					}
 				} else { return {} }
@@ -1218,77 +1234,27 @@ func emit_fold_concat {seed source env funcs cur_fn st |
 	}
 }
 
-func emit_hof_fold {rest env funcs cur_fn st |
-	with {parts} = { [split_lambda_block [lindex [lindex rest 0] 1]] } {
-		with {source} = { [fold_concat_source parts [lindex rest 2] funcs] } {
-			if [empty? source] {
-				emit_fold_loop rest parts env funcs cur_fn st
-			} else {
-				emit_fold_concat [lindex rest 1] source env funcs cur_fn st
-			}
-		}
-	}
-}
-
-func emit_fold_loop {rest lam_parts env funcs cur_fn st |
-	with {ir} = { [emit_expr [lindex rest 1] env funcs cur_fn 0 st] } {
-		with {params body iv st1} = { [lindex lam_parts 0] [lindex lam_parts 1] [lindex ir 0] [lindex ir 1] } {
-			with {lr} = { [emit_expr [lindex rest 2] env funcs cur_fn 0 st1] } {
-				with {lv st2} = { [lindex lr 0] [lindex lr 1] } {
-					with {anm enm} = { [lindex params 0] [lindex params 1] } {
-						with {t0} = { [fresh_tmp st2 "dr"] } {
-							with {dr st3} = { [lindex t0 0] [lindex t0 1] } {
-								with {t1} = { [fresh_tmp st3 "dl"] } {
-									with {dl st4} = { [lindex t1 0] [lindex t1 1] } {
-										with {t2} = { [fresh_tmp st4 "di"] } {
-											with {di st5} = { [lindex t2 0] [lindex t2 1] } {
-												with {t3} = { [fresh_tmp st5 "lv"] } {
-													with {acv st6} = { [lindex t3 0] [lindex t3 1] } {
-														with {t4} = { [fresh_tmp st6 "lv"] } {
-															with {ecv st7} = { [lindex t4 0] [lindex t4 1] } {
-																with {st8} = { [emit_line st7 [join [list "    XVal " dr " = " iv ";"] ""]] } {
-																	with {st9} = { [emit_line st8 "    {"] } {
-																		with {st10} = { [emit_line st9 [join [list "        XVal " acv " = " dr ";"] ""]] } {
-																			with {st11} = { [emit_line st10 [join [list "        const XList " dl " = xsh_val_to_xlist(ctx, " lv ", ((XLoc){\"\", 0, 0}), \"fold\");"] ""]] } {
-																				with {st12} = { [emit_line st11 [join [list "        const XVal * restrict " dl "_it = " dl ".items;"] ""]] } {
-																					with {st13} = { [emit_line st12 [join [list "        for (uint32_t " di " = 0; " di " < " dl ".len; " di "++) {"] ""]] } {
-																						with {st14} = { [emit_line st13 [join [list "            XVal " ecv " = " dl "_it[" di "];"] ""]] } {
-																							with {st15} = { [emit_stmts_assign body 0 [length body] acv [cons [list enm ecv] [cons [list anm acv] env]] funcs cur_fn 0 st14] } {
-																								with {st16} = { [emit_line st15 "        }"] } {
-																									with {st17} = { [emit_line st16 [join [list "        " dr " = " acv ";"] ""]] } {
-																										list dr [emit_line st17 "    }"]
-																									}
-																								}
-																							}
-																						}
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+func emit_fold {head rest env funcs cur_fn mode st |
+	with {source} = { [if [eq [length rest] 3] {
+		if [eq [lindex [lindex rest 0] 0] "block"] {
+			fold_concat_source [split_lambda_block [lindex [lindex rest 0] 1]] [lindex rest 2] env funcs
+		} else { return {} }
+	} else { return {} }] } {
+		if [empty? source] {
+			emit_general_call head rest env funcs cur_fn mode 0 {} st
+		} else {
+			emit_fold_concat [lindex rest 1] source env funcs cur_fn st
 		}
 	}
 }
 
 func emit_general_call {head rest env funcs cur_fn mode is_tail cur_params st |
 	with {hk hv argc} = { [lindex head 0] [lindex head 1] [length rest] } {
+		if [or [not [eq hk "sym"]] [not [eq [env_lookup env hv 0] ""]]] {
+			emit_value_call head rest argc env funcs cur_fn mode st
+		} else {
 		with {er} = { [emit_expr_list rest 0 argc env funcs cur_fn 0 st {}] } {
 			with {vars st1} = { [lindex er 0] [lindex er 1] } {
-				if [eq hk "sym"] {
 					with {farity} = { [lookup_func funcs hv 0] } {
 						if [eq farity argc] {
 							if [and [eq is_tail 1] [eq hv cur_fn]] {
@@ -1329,15 +1295,38 @@ func emit_general_call {head rest env funcs cur_fn mode is_tail cur_params st |
 								}
 							}
 						} else {
-							if [is_named_builtin hv] {
-								emit_builtin_call hv vars argc cur_fn mode st1
+							if [eq farity -1] {
+								if [is_named_builtin hv] {
+									emit_builtin_call hv vars argc cur_fn mode st1
+								} else {
+									emit_ext_call head vars argc env funcs cur_fn mode st1
+								}
 							} else {
-								emit_ext_call head vars argc env funcs cur_fn mode st1
+								emit_call_through "xsh_call_value" [lindex [emit_expr head env funcs cur_fn 0 st1] 0] vars argc cur_fn mode st1
 							}
 						}
 					}
-				} else {
-					emit_ext_call head vars argc env funcs cur_fn mode st1
+			}
+		}
+		}
+	}
+}
+
+# Calls a lambda or name held in a variable or returned by an expression. A quoted head is always a program.
+func emit_value_call {head rest argc env funcs cur_fn mode st |
+	with {hr target} = { [emit_expr head env funcs cur_fn 0 st] [if [eq [lindex head 0] "str"] { id "xsh_exec_external" } else { id "xsh_call_value" }] } {
+		with {er} = { [emit_expr_list rest 0 argc env funcs cur_fn 0 [lindex hr 1] {}] } {
+			emit_call_through target [lindex hr 0] [lindex er 0] argc cur_fn mode [lindex er 1]
+		}
+	}
+}
+
+func emit_call_through {target callee vars argc cur_fn mode st |
+	with {tr} = { [fresh_tmp st "xr"] } {
+		with {rv st1} = { [lindex tr 0] [lindex tr 1] } {
+			with {ar} = { [if [eq argc 0] { list "NULL" st1 } else { emit_arg_array vars argc st1 }] } {
+				with {line} = { [join [list "    XVal " rv " = " target "(ctx, " callee ", " argc ", " [lindex ar 0] ", " mode ", ((XLoc){\"\", 0, 0}));"] ""] } {
+					list rv [emit_err_check [emit_line [lindex ar 1] line] cur_fn]
 				}
 			}
 		}
@@ -1382,29 +1371,7 @@ func emit_builtin_call {name vars argc cur_fn mode st |
 
 func emit_ext_call {head vars argc env funcs cur_fn mode st |
 	with {hr} = { [emit_expr head env funcs cur_fn 0 st] } {
-		with {hv st1} = { [lindex hr 0] [lindex hr 1] } {
-			with {tr} = { [fresh_tmp st1 "xr"] } {
-				with {rv st2} = { [lindex tr 0] [lindex tr 1] } {
-					if [eq argc 0] {
-						with {st3} = { [emit_line st2 [join [list "    XVal " rv " = xsh_exec_external(ctx, " hv ", 0, NULL, " mode ", ((XLoc){\"\", 0, 0}));"] ""]] } {
-							list rv [emit_err_check st3 cur_fn]
-						}
-					} else {
-						with {ar} = { [fresh_tmp st2 "xa"] } {
-							with {arr st3} = { [lindex ar 0] [lindex ar 1] } {
-								with {st4} = { [emit_line st3 [join [list "    XVal " arr "[" argc "];"] ""]] } {
-									with {st5} = { [emit_arr_assigns arr vars 0 argc st4] } {
-										with {st6} = { [emit_line st5 [join [list "    XVal " rv " = xsh_exec_external(ctx, " hv ", " argc ", " arr ", " mode ", ((XLoc){\"\", 0, 0}));"] ""]] } {
-											list rv [emit_err_check st6 cur_fn]
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+		emit_call_through "xsh_exec_external" [lindex hr 0] vars argc cur_fn mode [lindex hr 1]
 	}
 }
 
@@ -1445,7 +1412,7 @@ func collect_funcs {stmts i n acc |
 				if [and [eq [lindex [lindex items 0] 0] "sym"] [eq [lindex [lindex items 0] 1] "func"]] {
 					with {fname blk} = { [lindex [lindex items 1] 1] [lindex items 2] } {
 						with {parts} = { [split_lambda_block [lindex blk 1]] } {
-							collect_funcs stmts [+ i 1] n [cons [list fname [length [lindex parts 0]] [lindex parts 0] [lindex parts 1]] acc]
+							collect_funcs stmts [+ i 1] n [cons [list fname [if [list_has [lindex parts 0] "..." 0] { return -2 } else { length [lindex parts 0] }] [value_params [lindex parts 0]] [lindex parts 1] [lindex parts 0]] acc]
 						}
 					}
 				} else {
@@ -1479,23 +1446,26 @@ func emit_protos {funcs i n st |
 func emit_func_defs {funcs i n st |
 	if [eq i n] { return st } else {
 		with {f} = { [lindex funcs i] } {
-			with {nm params body} = { [lindex f 0] [lindex f 2] [lindex f 3] } {
-				with {st1} = { [emit_line st [join [list "static XVal xsh_u_" [c_ident nm] "(XCtx * restrict ctx" [format_sig_params params 0 [length params] {}] ") {"] ""]] } {
-					with {st2} = { [emit_line st1 "    XArena _caller_arena = ctx->arena;"] } {
-						with {st3} = { [emit_line st2 "    ctx->arena = (XArena){0};"] } {
-							with {st4} = { [emit_line st3 "    for (;;) {"] } {
-								with {st5} = { [emit_tail_block body [params_to_env params 0 [length params] {}] funcs nm 0 params st4] } {
-									with {st6} = { [emit_line st5 "    }"] } {
-										with {st7} = { [emit_line st6 "}"] } {
-											emit_func_defs funcs [+ i 1] n [emit_line st7 ""]
-										}
-									}
-								}
+			with {nm params body} = { [c_ident [lindex f 0]] [lindex f 2] [lindex f 3] } {
+				with {argc} = { [length params] } {
+					with {s1} = { [emit_line [nested_state st] [join [list "static XVal xsh_u_" nm "(XCtx * restrict ctx" [format_sig_params params 0 argc {}] ") {"] ""]] } {
+						with {s2} = { [emit_frame body [params_to_env params 0 argc {}] funcs [lindex f 0] params s1] } {
+							with {s3} = { [emit_line s2 [join [list "static XVal xsh_w_" nm "(XCtx * restrict ctx, XClosure * restrict clos, uint8_t mode, int argc, const XVal * restrict argv) { return xsh_u_" nm "(ctx" [argv_args 0 argc "" {}] "); }"] ""]] } {
+								emit_func_defs funcs [+ i 1] n [add_function st [emit_line s3 ""]]
 							}
 						}
 					}
 				}
 			}
+		}
+	}
+}
+
+# Functions are registered by name so that a name can be passed and called like a lambda.
+func emit_registrations {funcs i n st |
+	if [eq i n] { return st } else {
+		with {f} = { [lindex funcs i] } {
+			emit_registrations funcs [+ i 1] n [emit_line st [join [list "    xsh_register_dyn_func(" [c_str [lindex f 0]] ", xsh_w_" [c_ident [lindex f 0]] ", " [closure_shape [lindex f 4]] ", " [c_str [join [lindex f 4] " "]] ");"] ""]]
 		}
 	}
 }
@@ -1575,19 +1545,15 @@ func emit_main_epilogue {st |
 
 func compile_source {src |
 	with {toks} = { [lex src] } {
-		with {pr} = { [parse_stmts toks 0 [length toks] "EOF" {}] } {
+		with {pr} = { [parse_stmts toks 0 [token_count toks] "EOF" {}] } {
 			with {stmts} = { [lindex pr 0] } {
 				with {funcs} = { [collect_funcs stmts 0 [length stmts] {}] } {
-					with {st0} = { [emit_header [list {} 1]] } {
+					with {st0} = { [emit_header [list {} 1 {}]] } {
 						with {st1} = { [emit_protos funcs 0 [length funcs] st0] } {
-							with {st2} = { [emit_line st1 ""] } {
-								with {st3} = { [emit_func_defs funcs 0 [length funcs] st2] } {
-									with {st4} = { [emit_main_prologue st3] } {
-										with {st5} = { [emit_main_stmts stmts 0 [length stmts] funcs st4] } {
-											with {st6} = { [emit_main_epilogue st5] } {
-												join [reverse [lindex st6 0]] ""
-											}
-										}
+							with {st2} = { [emit_func_defs funcs 0 [length funcs] [nested_state st1]] } {
+								with {st3} = { [emit_registrations funcs 0 [length funcs] [emit_main_prologue st2]] } {
+									with {st4} = { [emit_main_epilogue [emit_main_stmts stmts 0 [length stmts] funcs st3]] } {
+										join [list [state_text st1] [chr 10] [join [reverse [lindex st4 2]] ""] [state_text st4]] ""
 									}
 								}
 							}
@@ -1635,6 +1601,28 @@ func rs_emit_list_literal {blk env funcs cur_fn st |
 	}
 }
 
+func rs_emit_params {names i n st |
+	if [eq i n] { return st } else {
+		rs_emit_params names [+ i 1] n [emit_line st [join [list "    let mut v_" [c_ident [lindex names i]] " = argv[" i "].clone();"] ""]]
+	}
+}
+
+func rs_emit_lambda {parts env funcs st |
+	with {params body nr} = { [lindex parts 0] [lindex parts 1] [fresh_tmp st "lambda"] } {
+		with {names caps fn outer} = { [value_params params] [captured_vars env [names_in_stmts {} body] params 0 {}] [lindex nr 0] [lindex nr 1] } {
+			with {inner_env s1} = { [params_to_env names 0 [length names] [captures_to_env caps "caps" 0 {}]] [emit_line [nested_state outer] [join [list "fn " fn "(ctx: &mut XCtx, caps: &[XVal], argv: &[XVal]) -> Result<XVal, String> {"] ""]] } {
+				with {s2} = { [emit_line [rs_emit_params names 0 [length names] s1] "    loop {"] } {
+					with {s3} = { [rs_emit_tail_block body inner_env funcs "{lambda}" 0 names s2] } {
+						with {inner vals} = { [emit_line [emit_line s3 "    }"] "}"] [map {c | lindex c 1} caps] } {
+							list [join [list "xval_lambda(" fn ", " [closure_shape params] ", " [c_str [join params " "]] ", vec![" [rs_join_clones vals 0 [length vals] {}] "])"] ""] [add_lambda outer inner]
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func rs_emit_expr {node env funcs cur_fn st |
 	with {k v} = { [lindex node 0] [lindex node 1] } {
 		if [eq k "str"] {
@@ -1672,7 +1660,11 @@ func rs_emit_expr {node env funcs cur_fn st |
 				}
 			} else {
 				if [eq k "block"] {
-					rs_emit_list_literal node env funcs cur_fn st
+					if [is_lambda_block v] {
+						rs_emit_lambda [split_lambda_block v] env funcs st
+					} else {
+						rs_emit_list_literal node env funcs cur_fn st
+					}
 				} else {
 					if [eq k "sub"] {
 						rs_emit_call_items v env funcs cur_fn 0 0 {} st
@@ -1764,6 +1756,9 @@ func rs_emit_call_items {items env funcs cur_fn mode is_tail cur_params st |
 					if [eq hv "seq"] {
 						rs_emit_seq rest 0 [length rest] env funcs cur_fn st
 					} else {
+					if [is_bound hv env funcs] {
+						rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+					} else {
 					if [eq hv "range"] {
 						rs_emit_range rest env funcs cur_fn st
 					} else {
@@ -1779,31 +1774,14 @@ func rs_emit_call_items {items env funcs cur_fn mode is_tail cur_params st |
 					if [eq hv "not"] {
 						rs_emit_logic_not rest env funcs cur_fn st
 					} else {
-					if [eq hv "map"] {
-						if [eq [length rest] 2] {
-							if [eq [lindex [lindex rest 0] 0] "block"] {
-								rs_emit_hof_map rest env funcs cur_fn st
-							} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
-						} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
-					} else {
-					if [eq hv "filter"] {
-						if [eq [length rest] 2] {
-							if [eq [lindex [lindex rest 0] 0] "block"] {
-								rs_emit_hof_filter rest env funcs cur_fn st
-							} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
-						} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
-					} else {
-					if [eq hv "fold"] {
-						if [eq [length rest] 3] {
-							if [eq [lindex [lindex rest 0] 0] "block"] {
-								rs_emit_hof_fold rest env funcs cur_fn st
-							} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
-						} else { rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st }
+						rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+					}}}}}}}}}}}}}}
+				} else {
+					if [and [eq hk "sub"] [empty? rest]] {
+						rs_emit_expr head env funcs cur_fn st
 					} else {
 						rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
-					}}}}}}}}}}}}}}}}
-				} else {
-					rs_emit_general_call head rest env funcs cur_fn mode is_tail cur_params st
+					}
 				}
 			}
 		}
@@ -2056,153 +2034,13 @@ func rs_emit_logic_not {rest env funcs cur_fn st |
 	}
 }
 
-func rs_emit_hof_map {rest env funcs cur_fn st |
-	with {lam_parts lr} = { [split_lambda_block [lindex [lindex rest 0] 1]] [rs_emit_expr [lindex rest 1] env funcs cur_fn st] } {
-		with {pnm body lv st1} = { [lindex [lindex lam_parts 0] 0] [lindex lam_parts 1] [lindex lr 0] [lindex lr 1] } {
-			with {t0} = { [fresh_tmp st1 "mr"] } {
-				with {mr st2} = { [lindex t0 0] [lindex t0 1] } {
-					with {t1} = { [fresh_tmp st2 "ml"] } {
-						with {ml st3} = { [lindex t1 0] [lindex t1 1] } {
-							with {t2} = { [fresh_tmp st3 "mo"] } {
-								with {mo st4} = { [lindex t2 0] [lindex t2 1] } {
-									with {t3} = { [fresh_tmp st4 "me"] } {
-										with {me st5} = { [lindex t3 0] [lindex t3 1] } {
-											with {t4} = { [fresh_tmp st5 "lv"] } {
-												with {lcv st6} = { [lindex t4 0] [lindex t4 1] } {
-													with {s1} = { [emit_line st6 [join [list "    let mut " mr " = xval_void();"] ""]] } {
-														with {s2} = { [emit_line s1 "    {"] } {
-															with {s3} = { [emit_line s2 [join [list "        let " ml " = xval_to_list(&" lv ", \"map\")?;"] ""]] } {
-																with {s4} = { [emit_line s3 [join [list "        let mut " mo " = Vec::with_capacity(" ml ".len());"] ""]] } {
-																	with {s5} = { [emit_line s4 [join [list "        for " lcv " in " ml ".iter().cloned() {"] ""]] } {
-																		with {s6} = { [emit_line s5 [join [list "            let mut " me " = xval_void();"] ""]] } {
-																			with {s7} = { [rs_emit_stmts_assign body 0 [length body] me [cons [list pnm lcv] env] funcs cur_fn 0 s6] } {
-																				with {s8} = { [emit_line s7 [join [list "            " mo ".push(" me ");"] ""]] } {
-																					with {s9} = { [emit_line s8 "        }"] } {
-																						with {s10} = { [emit_line s9 [join [list "        " mr " = xval_list(" mo ");"] ""]] } {
-																							list mr [emit_line s10 "    }"]
-																						}
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-func rs_emit_hof_filter {rest env funcs cur_fn st |
-	with {lam_parts lr} = { [split_lambda_block [lindex [lindex rest 0] 1]] [rs_emit_expr [lindex rest 1] env funcs cur_fn st] } {
-		with {pnm body lv st1} = { [lindex [lindex lam_parts 0] 0] [lindex lam_parts 1] [lindex lr 0] [lindex lr 1] } {
-			with {t0} = { [fresh_tmp st1 "fr"] } {
-				with {fr st2} = { [lindex t0 0] [lindex t0 1] } {
-					with {t1} = { [fresh_tmp st2 "fl"] } {
-						with {fl st3} = { [lindex t1 0] [lindex t1 1] } {
-							with {t2} = { [fresh_tmp st3 "fo"] } {
-								with {fo st4} = { [lindex t2 0] [lindex t2 1] } {
-									with {t3} = { [fresh_tmp st4 "fp"] } {
-										with {fp st5} = { [lindex t3 0] [lindex t3 1] } {
-											with {t4} = { [fresh_tmp st5 "lv"] } {
-												with {lcv st6} = { [lindex t4 0] [lindex t4 1] } {
-													with {s1} = { [emit_line st6 [join [list "    let mut " fr " = xval_void();"] ""]] } {
-														with {s2} = { [emit_line s1 "    {"] } {
-															with {s3} = { [emit_line s2 [join [list "        let " fl " = xval_to_list(&" lv ", \"filter\")?;"] ""]] } {
-																with {s4} = { [emit_line s3 [join [list "        let mut " fo " = Vec::new();"] ""]] } {
-																	with {s5} = { [emit_line s4 [join [list "        for " lcv " in " fl ".iter().cloned() {"] ""]] } {
-																		with {s6} = { [emit_line s5 [join [list "            let mut " fp " = xval_void();"] ""]] } {
-																			with {s7} = { [rs_emit_stmts_assign body 0 [length body] fp [cons [list pnm lcv] env] funcs cur_fn 0 s6] } {
-																				with {s8} = { [emit_line s7 [join [list "            if xval_to_int(&" fp ", \"filter\")? != 0 { " fo ".push(" lcv ".clone()); }"] ""]] } {
-																					with {s9} = { [emit_line s8 "        }"] } {
-																						with {s10} = { [emit_line s9 [join [list "        " fr " = xval_list(" fo ");"] ""]] } {
-																							list fr [emit_line s10 "    }"]
-																						}
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-func rs_emit_hof_fold {rest env funcs cur_fn st |
-	with {lam_parts ir} = { [split_lambda_block [lindex [lindex rest 0] 1]] [rs_emit_expr [lindex rest 1] env funcs cur_fn st] } {
-		with {params body iv st1} = { [lindex lam_parts 0] [lindex lam_parts 1] [lindex ir 0] [lindex ir 1] } {
-			with {lr} = { [rs_emit_expr [lindex rest 2] env funcs cur_fn st1] } {
-				with {lv st2} = { [lindex lr 0] [lindex lr 1] } {
-					with {anm enm} = { [lindex params 0] [lindex params 1] } {
-						with {t0} = { [fresh_tmp st2 "dr"] } {
-							with {dr st3} = { [lindex t0 0] [lindex t0 1] } {
-								with {t1} = { [fresh_tmp st3 "dl"] } {
-									with {dl st4} = { [lindex t1 0] [lindex t1 1] } {
-										with {t2} = { [fresh_tmp st4 "lv"] } {
-											with {acv st5} = { [lindex t2 0] [lindex t2 1] } {
-												with {t3} = { [fresh_tmp st5 "lv"] } {
-													with {ecv st6} = { [lindex t3 0] [lindex t3 1] } {
-														with {s1} = { [emit_line st6 [join [list "    let mut " dr " = " iv ".clone();"] ""]] } {
-															with {s2} = { [emit_line s1 "    {"] } {
-																with {s3} = { [emit_line s2 [join [list "        let mut " acv " = " dr ".clone();"] ""]] } {
-																	with {s4} = { [emit_line s3 [join [list "        let " dl " = xval_to_list(&" lv ", \"fold\")?;"] ""]] } {
-																		with {s5} = { [emit_line s4 [join [list "        for " ecv " in " dl ".iter().cloned() {"] ""]] } {
-																			with {s6} = { [rs_emit_stmts_assign body 0 [length body] acv [cons [list enm ecv] [cons [list anm acv] env]] funcs cur_fn 0 s5] } {
-																				with {s7} = { [emit_line s6 "        }"] } {
-																					with {s8} = { [emit_line s7 [join [list "        " dr " = " acv ";"] ""]] } {
-																						list dr [emit_line s8 "    }"]
-																					}
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
 func rs_emit_general_call {head rest env funcs cur_fn mode is_tail cur_params st |
 	with {hk hv argc} = { [lindex head 0] [lindex head 1] [length rest] } {
+		if [or [not [eq hk "sym"]] [not [eq [env_lookup env hv 0] ""]]] {
+			rs_emit_value_call head rest argc env funcs cur_fn mode st
+		} else {
 		with {er} = { [rs_emit_expr_list rest 0 argc env funcs cur_fn st {}] } {
 			with {vars st1} = { [lindex er 0] [lindex er 1] } {
-				if [eq hk "sym"] {
 					with {farity} = { [lookup_func funcs hv 0] } {
 						if [eq farity argc] {
 							if [and [eq is_tail 1] [eq hv cur_fn]] {
@@ -2223,37 +2061,37 @@ func rs_emit_general_call {head rest env funcs cur_fn mode is_tail cur_params st
 								}
 							}
 						} else {
-							if [is_named_builtin hv] {
+							if [and [eq farity -1] [is_named_builtin hv]] {
 								with {tr} = { [fresh_tmp st1 "br"] } {
 									with {rv st2} = { [lindex tr 0] [lindex tr 1] } {
 										list rv [emit_line st2 [join [list "    let " rv " = xsh_call_named_builtin(ctx, " [c_str hv] ", &[" [rs_join_clones vars 0 argc {}] "], " mode "u8)?;"] ""]]
 									}
 								}
 							} else {
-								with {hr} = { [rs_emit_expr head env funcs cur_fn st1] } {
-									with {hval st2} = { [lindex hr 0] [lindex hr 1] } {
-										with {tr} = { [fresh_tmp st2 "xr"] } {
-											with {rv st3} = { [lindex tr 0] [lindex tr 1] } {
-												list rv [emit_line st3 [join [list "    let " rv " = xsh_exec_external(ctx, &" hval ", &[" [rs_join_clones vars 0 argc {}] "], " mode "u8)?;"] ""]]
-											}
-										}
-									}
+								with {hr target} = { [rs_emit_expr head env funcs cur_fn st1] [if [eq farity -1] { id "xsh_exec_external" } else { id "xsh_call_value" }] } {
+									rs_emit_call_through target [lindex hr 0] vars argc mode [lindex hr 1]
 								}
 							}
 						}
 					}
-				} else {
-					with {hr} = { [rs_emit_expr head env funcs cur_fn st1] } {
-						with {hval st2} = { [lindex hr 0] [lindex hr 1] } {
-							with {tr} = { [fresh_tmp st2 "xr"] } {
-								with {rv st3} = { [lindex tr 0] [lindex tr 1] } {
-									list rv [emit_line st3 [join [list "    let " rv " = xsh_exec_external(ctx, &" hval ", &[" [rs_join_clones vars 0 argc {}] "], " mode "u8)?;"] ""]]
-								}
-							}
-						}
-					}
-				}
 			}
+		}
+		}
+	}
+}
+
+func rs_emit_value_call {head rest argc env funcs cur_fn mode st |
+	with {hr target} = { [rs_emit_expr head env funcs cur_fn st] [if [eq [lindex head 0] "str"] { id "xsh_exec_external" } else { id "xsh_call_value" }] } {
+		with {er} = { [rs_emit_expr_list rest 0 argc env funcs cur_fn [lindex hr 1] {}] } {
+			rs_emit_call_through target [lindex hr 0] [lindex er 0] argc mode [lindex er 1]
+		}
+	}
+}
+
+func rs_emit_call_through {target callee vars argc mode st |
+	with {tr} = { [fresh_tmp st "xr"] } {
+		with {rv st1} = { [lindex tr 0] [lindex tr 1] } {
+			list rv [emit_line st1 [join [list "    let " rv " = " target "(ctx, &" callee ", &[" [rs_join_clones vars 0 argc {}] "], " mode "u8)?;"] ""]]
 		}
 	}
 }
@@ -2295,19 +2133,29 @@ func rs_format_sig_params {params i n acc |
 func rs_emit_func_defs {funcs i n st |
 	if [eq i n] { return st } else {
 		with {f} = { [lindex funcs i] } {
-			with {nm params body} = { [lindex f 0] [lindex f 2] [lindex f 3] } {
-				with {s1} = { [emit_line st [join [list "fn xsh_u_" [c_ident nm] "(ctx: &mut XCtx" [rs_format_sig_params params 0 [length params] {}] ") -> Result<XVal, String> {"] ""]] } {
-					with {s2} = { [emit_line s1 "    loop {"] } {
-						with {s3} = { [rs_emit_tail_block body [params_to_env params 0 [length params] {}] funcs nm 0 params s2] } {
-							with {s4} = { [emit_line s3 "    }"] } {
-								with {s5} = { [emit_line s4 "}"] } {
-									rs_emit_func_defs funcs [+ i 1] n [emit_line s5 ""]
+			with {nm params body} = { [c_ident [lindex f 0]] [lindex f 2] [lindex f 3] } {
+				with {argc} = { [length params] } {
+					with {s1} = { [emit_line [nested_state st] [join [list "fn xsh_u_" nm "(ctx: &mut XCtx" [rs_format_sig_params params 0 argc {}] ") -> Result<XVal, String> {"] ""]] } {
+						with {s2} = { [emit_line s1 "    loop {"] } {
+							with {s3} = { [rs_emit_tail_block body [params_to_env params 0 argc {}] funcs [lindex f 0] 0 params s2] } {
+								with {s4} = { [emit_line [emit_line s3 "    }"] "}"] } {
+									with {s5} = { [emit_line s4 [join [list "fn xsh_w_" nm "(ctx: &mut XCtx, caps: &[XVal], argv: &[XVal]) -> Result<XVal, String> { xsh_u_" nm "(ctx" [argv_args 0 argc ".clone()" {}] ") }"] ""]] } {
+										rs_emit_func_defs funcs [+ i 1] n [add_function st [emit_line s5 ""]]
+									}
 								}
 							}
 						}
 					}
 				}
 			}
+		}
+	}
+}
+
+func rs_emit_registrations {funcs i n st |
+	if [eq i n] { return st } else {
+		with {f} = { [lindex funcs i] } {
+			rs_emit_registrations funcs [+ i 1] n [emit_line st [join [list "    ctx.funcs.insert(" [c_str [lindex f 0]] ", xval_lambda(xsh_w_" [c_ident [lindex f 0]] ", " [closure_shape [lindex f 4]] ", " [c_str [join [lindex f 4] " "]] ", Vec::new()));"] ""]]
 		}
 	}
 }
@@ -2328,13 +2176,13 @@ func rs_emit_main_stmts {stmts i n funcs st |
 
 func compile_source_rust {src rt_rs_src |
 	with {toks} = { [lex src] } {
-		with {pr} = { [parse_stmts toks 0 [length toks] "EOF" {}] } {
+		with {pr} = { [parse_stmts toks 0 [token_count toks] "EOF" {}] } {
 			with {stmts} = { [lindex pr 0] } {
 				with {funcs} = { [collect_funcs stmts 0 [length stmts] {}] } {
-					with {st0} = { [emit_line [list [list rt_rs_src] 1] ""] } {
+					with {st0} = { [emit_line [list {} 1 {}] ""] } {
 						with {st1} = { [rs_emit_func_defs funcs 0 [length funcs] st0] } {
 							with {st2} = { [emit_line st1 "fn xsh_main(ctx: &mut XCtx) -> Result<(), String> {"] } {
-								with {st3} = { [rs_emit_main_stmts stmts 0 [length stmts] funcs st2] } {
+								with {st3} = { [rs_emit_main_stmts stmts 0 [length stmts] funcs [rs_emit_registrations funcs 0 [length funcs] st2]] } {
 									with {st4} = { [emit_line st3 "    Ok(())"] } {
 										with {st5} = { [emit_line st4 "}"] } {
 											with {st6} = { [emit_line st5 "fn main() {"] } {
@@ -2344,7 +2192,7 @@ func compile_source_rust {src rt_rs_src |
 															with {st10} = { [emit_line st9 "        std::process::exit(1);"] } {
 																with {st11} = { [emit_line st10 "    }"] } {
 																	with {st12} = { [emit_line st11 "}"] } {
-																		join [reverse [lindex st12 0]] ""
+																		join [list rt_rs_src [join [lindex st12 2] ""] [state_text st12]] ""
 																	}
 																}
 															}
