@@ -231,6 +231,13 @@ static inline void xarena_trash_arena(XArena * restrict a) {
     a->total_allocated = 0;
 }
 
+static inline void xarena_drain_pool(void) {
+    XArena pooled = {g_tl_chunk_pool, NULL, 0};
+    xarena_destroy(&pooled);
+    g_tl_chunk_pool = NULL;
+    g_tl_chunk_pool_n = 0;
+}
+
 XSH_MALLOC
 static inline void *xarena_alloc(XArena * restrict a, size_t sz) {
     if (sz == 0) sz = 1;
@@ -613,6 +620,16 @@ static inline void xsh_raise(XCtx *ctx, XLoc loc, const char *fmt, ...) {
     exit(1);
 }
 
+/* Hands an error returned by a call inside `try` to the handler. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noreturn))
+#endif
+static inline void xsh_raise_pending(XCtx *ctx) {
+    const XError *err = ctx->pending_err;
+    ctx->pending_err = NULL;
+    xsh_raise(ctx, err->loc, "%s", err->msg ? err->msg : "error");
+}
+
 static inline const char *xsh_typeof_cstr(XVal v) {
     switch (v.tag) {
     case XTAG_INT:
@@ -713,7 +730,7 @@ static inline XStr xsh_val_to_xstr(XCtx *ctx, XVal v) {
     case XTAG_CLOSURE: {
         const char *pdesc = (v.as.clos && v.as.clos->param_desc) ? v.as.clos->param_desc : "";
         size_t pl = strlen(pdesc);
-        size_t tot = pl + 6;
+        size_t tot = pl + 8;
         char *out = (char *)xarena_alloc(&ctx->arena, tot + 1);
         snprintf(out, tot + 1, "{%s | ...}", pdesc);
         return (XStr){out, (uint32_t)strlen(out), 0};
@@ -987,6 +1004,13 @@ static inline bool xsh_vals_equal(XCtx *ctx, XVal a, XVal b) {
     bool al = (a.tag == XTAG_LIST || a.tag == XTAG_INTLIST);
     bool bl = (b.tag == XTAG_LIST || b.tag == XTAG_INTLIST);
     if (al != bl) return false;
+    if (a.tag == XTAG_CLOSURE || b.tag == XTAG_CLOSURE) {
+        if (a.tag != b.tag || a.as.clos->fn != b.as.clos->fn) return false;
+        for (int i = 0; i < a.as.clos->n_caps; i++) {
+            if (!xsh_vals_equal(ctx, a.as.clos->caps[i], b.as.clos->caps[i])) return false;
+        }
+        return true;
+    }
     if (!al) {
         if (a.tag == XTAG_INT && b.tag == XTAG_INT) return a.as.i == b.as.i;
         if (a.tag == XTAG_VOID || b.tag == XTAG_VOID) return a.tag == b.tag;
@@ -1406,6 +1430,9 @@ static inline XStr xsh_getenv_req(XCtx *ctx, const char *name, XLoc loc) {
 static inline void xsh_setenv_val(XCtx *ctx, const char *name, XVal val, XLoc loc) {
     if (val.tag == XTAG_LIST || val.tag == XTAG_INTLIST) {
         xsh_raise(ctx, loc, "set: value must be a string, got a list. Variables are environment variables; use join to make a string, or keep the list in a `with` binding.");
+    }
+    if (val.tag == XTAG_CLOSURE) {
+        xsh_raise(ctx, loc, "set: value must be a string, got a lambda. Variables are environment variables; keep the lambda in a `with` binding.");
     }
     XStr s = xsh_val_to_xstr(ctx, val);
     char *cval = xarena_strdup(&ctx->arena, s.ptr, s.len);
@@ -3023,6 +3050,7 @@ cleanup:
     if (ta->in_fd >= 0) { close(ta->in_fd); ta->in_fd = -1; }
     if (ta->out_fd > STDERR_FILENO) { close(ta->out_fd); ta->out_fd = -1; }
     xsh_ctx_destroy(&tctx);
+    xarena_drain_pool();
     return NULL;
 }
 
@@ -3030,6 +3058,8 @@ static inline XVal xsh_run_pipe(XCtx *ctx, int n_stages, const XPipeStageDesc *s
     if (n_stages == 0) {
         return xsh_set_pending_err(ctx, xval_error(ctx, loc, "pipe requires at least one stage"));
     }
+    fflush(stdout);
+    fflush(stderr);
     bool capture = (mode == XSH_MODE_CAPTURE);
     int *in_fds = (int *)malloc((size_t)n_stages * sizeof(int));
     int *out_fds = (int *)malloc((size_t)n_stages * sizeof(int));
@@ -3191,108 +3221,131 @@ static inline XVal xsh_call_closure(XCtx *ctx, XClosure *cl, int argc, const XVa
 
 static inline XVal xsh_eval_tree(XCtx *ctx, XVal tree, uint8_t mode, XLoc loc);
 
-static inline XVal xsh_pipe_exec_list(XCtx *ctx, XList stages, bool capture, XLoc loc) {
-    uint32_t n = stages.len;
-    if (n == 0) return xval_void();
-    if (n == 1) {
-        XList cmd = xsh_val_to_xlist(ctx, stages.items[0], loc, "pipe");
-        if (cmd.len == 0) return xval_void();
-        return xsh_exec_external(ctx, cmd.items[0], (int)cmd.len - 1, cmd.items + 1, capture ? XSH_MODE_CAPTURE : XSH_MODE_SCRIPT, loc);
+static inline bool xval_is_word(XVal v, const char *word) {
+    return (v.tag == XTAG_SYM || v.tag == XTAG_STR) && v.len == strlen(word) && memcmp(v.as.str, word, v.len) == 0;
+}
+
+/* A pipe stage is a lambda, the name of a function, a framed lambda such as {each-line {x | ...}}, or {command args...}. */
+static inline XPipeStageDesc xsh_pipe_stage(XCtx *ctx, XVal stage, XLoc loc) {
+    XPipeStageDesc d = {.loc = loc};
+    if (stage.tag == XTAG_CLOSURE) {
+        d.kind = XPIPE_LAMBDA;
+        d.lambda = stage.as.clos;
+        return d;
     }
-    int (*pipes)[2] = (int (*)[2])malloc((size_t)(n - 1) * sizeof(int[2]));
-    for (uint32_t i = 0; i < n - 1; i++) {
-        if (xsh_pipe_cloexec(pipes[i]) != 0) {
-            for (uint32_t j = 0; j < i; j++) { close(pipes[j][0]); close(pipes[j][1]); }
-            free(pipes);
-            xsh_raise(ctx, loc, "pipe: failed to create pipe");
+    if (stage.tag == XTAG_SYM || stage.tag == XTAG_STR) {
+        XDynFuncEntry df;
+        XVal *word = (XVal *)xarena_alloc(&ctx->arena, sizeof(XVal));
+        *word = stage;
+        if (xsh_lookup_dyn_func(xarena_strdup(&ctx->arena, stage.as.str, stage.len), &df)) {
+            d.kind = XPIPE_LAMBDA;
+            d.lambda = (XClosure *)xarena_alloc(&ctx->arena, sizeof(XClosure));
+            *d.lambda = (XClosure){df.fn, df.arity, df.variadic, df.bare_ellipsis, 0, df.param_desc, NULL};
+        } else {
+            d.cmd_argc = 1;
+            d.cmd_argv = word;
+        }
+        return d;
+    }
+    XList words = xsh_val_to_xlist(ctx, stage, loc, "pipe");
+    if (!words.len) xsh_raise(ctx, loc, "pipe: a stage is empty");
+    XVal head = words.items[0];
+    XVal last = words.items[words.len - 1];
+    if (last.tag == XTAG_CLOSURE && words.len <= 3) {
+        bool sized = words.len == 3;
+        d.lambda = last.as.clos;
+        if (xval_is_word(head, "each-line") && !sized) {
+            d.kind = XPIPE_EACH_LINE;
+            return d;
+        }
+        if (xval_is_word(head, "slurp") && !sized) {
+            d.kind = XPIPE_SLURP;
+            return d;
+        }
+        if (xval_is_word(head, "each-record")) {
+            d.kind = XPIPE_EACH_RECORD;
+            d.delim = sized ? xsh_val_to_xstr(ctx, words.items[1]) : (XStr){"\n\n", 2, 0};
+            if (!d.delim.len) xsh_raise(ctx, loc, "each-record: the delimiter must not be empty");
+            return d;
+        }
+        if (xval_is_word(head, "each-chunk")) {
+            int64_t size = sized ? xsh_val_to_int64(ctx, words.items[1], loc, "each-chunk") : 4096;
+            if (size <= 0 || size > INT32_MAX) xsh_raise(ctx, loc, "each-chunk: the byte count must be positive");
+            d.kind = XPIPE_EACH_CHUNK;
+            d.chunk_size = (int)size;
+            return d;
         }
     }
-    int cap_pipe[2] = {-1, -1};
-    if (capture && xsh_pipe_cloexec(cap_pipe) != 0) {
-        for (uint32_t j = 0; j < n - 1; j++) { close(pipes[j][0]); close(pipes[j][1]); }
-        free(pipes);
-        xsh_raise(ctx, loc, "pipe: failed to create capture pipe");
+    if (xval_is_word(head, "job") && words.len == 2) {
+        d.kind = XPIPE_JOB;
+        d.job_handle = words.items[1];
+        return d;
     }
-    pid_t *pids = (pid_t *)calloc(n, sizeof(pid_t));
-    fflush(stdout);
-    fflush(stderr);
-    for (uint32_t i = 0; i < n; i++) {
-        XList cmd = xsh_val_to_xlist(ctx, stages.items[i], loc, "pipe");
-        if (cmd.len == 0) continue;
-        XStr hs = xsh_val_to_xstr(ctx, cmd.items[0]);
-        char *hc = (char *)malloc(hs.len + 1);
-        memcpy(hc, hs.ptr, hs.len);
-        hc[hs.len] = '\0';
-        char *full = xsh_search_path(hc);
-        if (!full) {
-            for (uint32_t j = 0; j < n - 1; j++) { close(pipes[j][0]); close(pipes[j][1]); }
-            if (capture) { close(cap_pipe[0]); close(cap_pipe[1]); }
-            free(pipes); free(pids);
-            XVal err = xval_error(ctx, loc, "pipe: could not find %s in PATH", hc);
-            free(hc);
-            return xsh_set_pending_err(ctx, err);
-        }
-        int vcap = 16 + (int)cmd.len, vlen = 0;
-        char **vec = (char **)malloc((size_t)vcap * sizeof(char *));
-        vec[vlen++] = full;
-        xsh_flatten_cmd_words(ctx, (int)cmd.len - 1, cmd.items + 1, &vec, &vlen, &vcap);
-        vec[vlen] = NULL;
-        free(hc);
-        pid_t pid = fork();
-        if (pid == 0) {
-            signal(SIGPIPE, SIG_DFL);
-            if (i > 0) dup2(pipes[i - 1][0], STDIN_FILENO);
-            if (i < n - 1) dup2(pipes[i][1], STDOUT_FILENO);
-            else if (capture) dup2(cap_pipe[1], STDOUT_FILENO);
-            for (uint32_t j = 0; j < n - 1; j++) { close(pipes[j][0]); close(pipes[j][1]); }
-            if (capture) { close(cap_pipe[0]); close(cap_pipe[1]); }
-            execv(full, vec);
-            _exit(127);
-        }
-        pids[i] = pid;
-        for (int k = 0; k < vlen; k++) free(vec[k]);
-        free(vec);
+    if (xval_is_word(head, "merge")) d.dispos = 1;
+    if (xval_is_word(head, "mute")) d.dispos = 2;
+    uint32_t skip = d.dispos ? 1 : 0;
+    d.cmd_argc = (int)(words.len - skip);
+    d.cmd_argv = words.items + skip;
+    return d;
+}
+
+static inline XVal xsh_pipe_values(XCtx *ctx, int argc, const XVal *argv, uint8_t mode, XLoc loc) {
+    XPipeStageDesc *stages = (XPipeStageDesc *)xarena_alloc(&ctx->arena, (size_t)argc * sizeof(XPipeStageDesc));
+    for (int i = 0; i < argc; i++) stages[i] = xsh_pipe_stage(ctx, argv[i], loc);
+    return xsh_run_pipe(ctx, argc, stages, mode, loc);
+}
+
+static inline XVal xsh_call_dynamic(XCtx *ctx, XVal callee, int argc, const XVal *argv, uint8_t mode, XLoc loc);
+
+/* Calls a value: a lambda, or the name of a function, builtin or program. */
+static inline XVal xsh_call_value(XCtx *ctx, XVal callee, int argc, const XVal *argv, uint8_t mode, XLoc loc) {
+    if (callee.tag == XTAG_CLOSURE) return xsh_call_closure(ctx, callee.as.clos, argc, argv, mode, loc);
+    if (callee.tag == XTAG_LIST || callee.tag == XTAG_INTLIST || callee.tag == XTAG_VOID || callee.tag == XTAG_ERROR) {
+        xsh_raise(ctx, loc, "cannot call a value of type %s", xsh_typeof_cstr(callee));
     }
-    for (uint32_t j = 0; j < n - 1; j++) { close(pipes[j][0]); close(pipes[j][1]); }
-    free(pipes);
-    char *outbuf = NULL;
-    size_t outlen = 0, outcap = 0;
-    if (capture) {
-        close(cap_pipe[1]);
-        outcap = 4096;
-        outbuf = (char *)malloc(outcap);
-        char chunk[4096];
-        ssize_t r;
-        while ((r = read(cap_pipe[0], chunk, sizeof(chunk))) > 0) {
-            if (outlen + (size_t)r + 1 > outcap) {
-                outcap = (outlen + (size_t)r + 1) * 2;
-                outbuf = (char *)realloc(outbuf, outcap);
-            }
-            memcpy(outbuf + outlen, chunk, (size_t)r);
-            outlen += (size_t)r;
-        }
-        close(cap_pipe[0]);
-        outbuf[outlen] = '\0';
+    callee.flags |= XVAL_FLAG_BARRIER;
+    return xsh_call_dynamic(ctx, callee, argc, argv, mode, loc);
+}
+
+static inline XVal xsh_map(XCtx *ctx, XVal fn, XVal list, XLoc loc) {
+    XList in = xsh_val_to_xlist(ctx, list, loc, "map");
+    XVal *out = (XVal *)xarena_alloc(&ctx->arena, (size_t)in.len * sizeof(XVal));
+    for (uint32_t i = 0; i < in.len; i++) {
+        out[i] = xsh_call_value(ctx, fn, 1, &in.items[i], XSH_MODE_CAPTURE, loc);
+        if (ctx->pending_err) return xval_void();
     }
-    int last_rc = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        if (pids[i] > 0) {
-            int status = 0;
-            waitpid(pids[i], &status, 0);
-            if (i == n - 1) last_rc = xsh_wait_exit_code(status);
+    return xval_from_xlist((XList){out, in.len});
+}
+
+static inline XVal xsh_filter(XCtx *ctx, XVal fn, XVal list, XLoc loc) {
+    XList in = xsh_val_to_xlist(ctx, list, loc, "filter");
+    XVal *out = (XVal *)xarena_alloc(&ctx->arena, (size_t)in.len * sizeof(XVal));
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < in.len; i++) {
+        XVal keep = xsh_call_value(ctx, fn, 1, &in.items[i], XSH_MODE_CAPTURE, loc);
+        if (ctx->pending_err) return xval_void();
+        if (xsh_val_to_int64(ctx, keep, loc, "filter") != 0) out[kept++] = in.items[i];
+    }
+    return xval_from_xlist((XList){out, kept});
+}
+
+static inline XVal xsh_fold(XCtx *ctx, XVal fn, XVal acc, XVal list, XLoc loc) {
+    XList in = xsh_val_to_xlist(ctx, list, loc, "fold");
+    XArena caller = ctx->arena;
+    ctx->arena = (XArena){0};
+    for (uint32_t i = 0; i < in.len; i++) {
+        XVal args[2] = {acc, in.items[i]};
+        acc = xsh_call_value(ctx, fn, 2, args, XSH_MODE_CAPTURE, loc);
+        if (ctx->pending_err) {
+            xarena_finish_err(ctx, &caller);
+            return xval_void();
+        }
+        /* Earlier accumulators are garbage. */
+        if (ctx->arena.cur && (ctx->arena.cur != ctx->arena.head || ctx->arena.cur->used >= XARENA_DEFAULT_CHUNK / 2)) {
+            xarena_step_loop(ctx, &acc, 1);
         }
     }
-    free(pids);
-    xsh_set_last_exit_code(last_rc);
-    if (capture) {
-        XVal * restrict res = (XVal *)xarena_alloc(&ctx->arena, 3 * sizeof(XVal));
-        res[0] = xval_int(last_rc);
-        res[1] = xval_str_arena(ctx, outbuf ? outbuf : "", outlen);
-        res[2] = xval_str_static("", 0);
-        free(outbuf);
-        return xval_from_xlist((XList){res, 3});
-    }
-    return xval_void();
+    return xarena_finish_val(ctx, &caller, acc);
 }
 
 static inline XVal xsh_int_add(XCtx *ctx, XVal a, XVal b, XLoc loc) {
@@ -3556,7 +3609,47 @@ static inline XVal xsh_call_named_builtin(XCtx *ctx, const char *name, int argc,
         if (argc < 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to pipe-exec"));
         XList stgs = xsh_val_to_xlist(ctx, argv[0], loc, "pipe-exec");
         bool cap = argc >= 2 && xsh_val_to_int64(ctx, argv[1], loc, "pipe-exec") != 0;
-        return xsh_pipe_exec_list(ctx, stgs, cap, loc);
+        if (!stgs.len) return xval_void();
+        XVal out = xsh_pipe_values(ctx, (int)stgs.len, stgs.items, cap ? XSH_MODE_CAPTURE : XSH_MODE_SCRIPT, loc);
+        if (ctx->pending_err || !cap) return out;
+        XVal *res = (XVal *)xarena_alloc(&ctx->arena, 3 * sizeof(XVal));
+        res[0] = xval_int(xsh_get_last_exit_code());
+        res[1] = out;
+        res[2] = xval_str_static("", 0);
+        return xval_from_xlist((XList){res, 3});
+    }
+    if (strcmp(name, "pipe") == 0 && argc == 0) return xval_error(ctx, loc, "pipe requires at least one stage");
+    if (strcmp(name, "pipe") == 0) return xsh_pipe_values(ctx, argc, argv, mode, loc);
+    if (strcmp(name, "map") == 0) {
+        if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to map"));
+        return xsh_map(ctx, argv[0], argv[1], loc);
+    }
+    if (strcmp(name, "filter") == 0) {
+        if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to filter"));
+        return xsh_filter(ctx, argv[0], argv[1], loc);
+    }
+    if (strcmp(name, "fold") == 0) {
+        if (argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to fold"));
+        return xsh_fold(ctx, argv[0], argv[1], argv[2], loc);
+    }
+    if (strcmp(name, "reverse") == 0) {
+        if (argc != 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to reverse"));
+        return xsh_reverse_val(ctx, argv[0], loc);
+    }
+    if (strcmp(name, "range") == 0) {
+        if (argc != 3) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to range"));
+        return xval_from_xintlist(xsh_range_loop(ctx, xsh_val_to_int64(ctx, argv[0], loc, "range"),
+            xsh_val_to_int64(ctx, argv[1], loc, "range"), xsh_val_to_int64(ctx, argv[2], loc, "range"), loc));
+    }
+    if (strcmp(name, "and") == 0 || strcmp(name, "or") == 0) {
+        if (argc != 2) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to %s", name));
+        bool a = xsh_val_to_int64(ctx, argv[0], loc, name) != 0;
+        bool b = xsh_val_to_int64(ctx, argv[1], loc, name) != 0;
+        return xval_int(name[0] == 'a' ? a && b : a || b);
+    }
+    if (strcmp(name, "not") == 0) {
+        if (argc != 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "Mismatched args to not"));
+        return xval_int(xsh_val_to_int64(ctx, argv[0], loc, "not") == 0);
     }
     if (strcmp(name, "trimRight") == 0) {
         if (argc < 1) return xsh_set_pending_err(ctx, xval_error(ctx, loc, "trimRight requires a string"));

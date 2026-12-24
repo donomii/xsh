@@ -5,6 +5,15 @@ runtime data share one tree representation. Evaluation is tree rewriting:
 the interpreter recursively reduces subtrees into atoms, then folds them
 into the parent. Not Lisp.
 
+This document specifies the intended language and shell contract. It is not a
+claim that every implementation already conforms. The original Go interpreter
+lives in `donomii/racketprogs/xsh`; this repository contains the self-hosted
+interpreter and compiler. The sections "Comparison with the Go implementation"
+and "Differences between this specification and `xshc`" distinguish observed
+implementation behavior from the contract. In particular, the Go execution,
+embedding and editor APIs described below are not APIs exported by the
+self-hosted interpreter.
+
 The language aims to be pleasant to debug and introspect. Every node in the
 program tree carries its source file, line, and column.
 
@@ -21,13 +30,16 @@ program tree carries its source file, line, and column.
   call, in which case it is applied to the remaining arguments.
 - `{ params… | seq expr expr expr }` — a single-line lambda with multiple
   body expressions, sequenced by `seq`.
-- `"text"` — a string literal.
+- `"text"` — a string literal. It may span lines. A backslash makes the
+  next character literal, so `\"` is a quote and `\n` is the letter `n`;
+  use `[chr 10]` for a newline. Variables are not expanded inside it.
 - `#…<newline>` and `/* … */` — comments.
 - `$NAME` — read the variable `NAME`.
 
 Whitespace and newlines are significant only as separators. Line breaks
 inside `{ … }` introduce new statements; on a single line, `seq` is used
-to chain expressions.
+to chain expressions. Spaces around a lambda's `|` are optional, and its
+body may start on the same line as the `|` or on a later one.
 
 
 ## Atoms
@@ -36,10 +48,13 @@ The interpreter distinguishes:
 
 - **Symbol** — a bare word. Numbers are symbols; the language does not
   promote between integer and floating types. Operations on integers and
-  floats are spelled differently (e.g. `+` vs `+.`).
+  floats are spelled differently (e.g. `+` vs `+.`). A quoted number is
+  accepted wherever a number is expected.
 - **String** — a quoted text value.
 - **List** — an ordered collection of atoms, written `{ … }`.
-- **Lambda** — a parameterised, unevaluated body.
+- **Lambda** — a parameterised, unevaluated body, with copies of the outer
+  variables it uses. It can be stored, passed to any function, returned
+  and called like any other value.
 - **Void** — "nothing happened". Returned by statements with no useful
   result and filtered out of result lists in some contexts.
 - **Error** — a value carrying a message and a source location.
@@ -51,11 +66,17 @@ There is one global namespace. It is shared with the operating system's
 process environment: writing a variable from xsh updates the corresponding
 environment variable, and reading a variable falls back to the environment
 if no in-shell value is set. Subprocesses inherit the variables their
-parent has set.
+parent has set. A variable holds a string: setting one to a list is an
+error. Use `join` to make a string, or bind the list with `with`.
 
 Variable references (`$NAME`) resolve at the moment of evaluation, not
-when an enclosing lambda is constructed. A free variable inside a lambda
-body therefore tracks whatever the variable holds at call time.
+when an enclosing lambda is constructed. A `$NAME` inside a lambda body
+therefore tracks whatever the variable holds at call time.
+
+Parameters and `with` names from an outer scope are different. Their
+values are copied into a lambda when it is made, and the lambda can only
+read them. Binding the same name again, inside or outside the lambda,
+does not change the copy.
 
 Reading a variable that is neither set in the shell nor present in the
 environment is an error visible to the program; it does not terminate
@@ -79,15 +100,16 @@ Argument arity is checked before substitution; an arity mismatch is an
 error. A trailing `...` parameter collects the remaining arguments into
 a list (variadics).
 
-In C-compiled programs, a function passes small values directly and larger immutable values by pointer.
-Each function releases its own arena. When a function returns, it copies only the parts of the return value
-stored in its arena into the caller's arena. When a tail-call loop resets its arena, it copies only live
-storage that arena owns. A new list or closure retains pointers to values created by its caller.
+Every function accepts lambdas as arguments and can call them. A call's
+head may be a variable or a `[...]` expression that holds a lambda, and
+the name of a function or built-in can be used wherever a lambda can. A
+bracket that holds only another `[...]` has that value and does not call
+it; to call a lambda that takes no arguments, bind it with `with` or
+write it as the head.
 
-In the C backend, a built-in `eq` used directly as an `if` or `when` condition compares its operands
-without allocating a result string. A one-byte `substr` result uses immutable shared storage.
-For lists, `fold {acc item | cons item acc} right [reverse left]` constructs the combined element array
-in one allocation when `cons` resolves to the built-in. An empty left list returns the accumulator directly.
+Each call computes in its own arena. Arguments are passed in as copies
+or as pointers to values that cannot change, the result is copied out to
+the caller, and the arena is destroyed.
 
 
 ## Commands
@@ -106,7 +128,9 @@ A call's head can be, tried in this order:
 
 A sub-expression call to an external program (`[program args…]`) runs
 the program with no inherited terminal, captures its standard output and
-standard error, and returns a list `{ exit-code stdout stderr }`.
+standard error, and returns a list `{ exit-code stdout stderr }`. A
+program that starts and exits non-zero still returns this list; only a
+program that cannot be started is an error.
 
 A top-level (statement-position) call to an external program runs on a
 pseudo-terminal sized to the screen: the program sees a real terminal
@@ -185,7 +209,8 @@ integers and symbols.
   value.
 - `eq a b`, `gt a b`, `lt a b` — comparison; `gt.` and `lt.` are the
   floating-point variants. Comparisons return `1` for true, `0` for
-  false. `eq` is structural on lists.
+  false. `eq` is structural on lists, compares other values by their
+  text, and is `0` for a list and a non-list.
 - `and a b`, `or a b`, `not a`, `nand a b`, `nor a b`, `xor a b` —
   Boolean combinators (defined in the standard library on top of
   `nand`).
@@ -198,7 +223,9 @@ integers and symbols.
 
 ### Arithmetic
 
-- `+ a b`, `- a b`, `* a b`, `/ a b` — integer arithmetic.
+- `+ a b`, `- a b`, `* a b`, `/ a b` — integer arithmetic. `/` discards
+  the fraction. A leading `+` or `-` is allowed; any other text that is
+  not an integer, including a float, is an error, as is division by zero.
 - `+. a b`, `-. a b`, `*. a b`, `/. a b` — floating-point arithmetic.
 
 ### Lists
@@ -210,14 +237,19 @@ integers and symbols.
   list with no elements or the empty string.
 - `length seq` — number of elements in a list, or number of runes in a
   string.
-- `lindex list i` — element at position `i`.
+- `lindex list i` — element at position `i`, counting from 0. A position
+  outside the list is an error, here and in `lset` and `lrange`.
 - `lset list i v` — set element at position `i` to `v`; returns the
   list.
 - `lrange list start end` — sublist; the symbols `start` and `end` are
-  accepted as the corresponding bounds.
-- `range start end step` — generate an integer list.
-- `split string delimiter` — break a string into a list of pieces.
-- `join list separator` — assemble a list into a string.
+  accepted as the corresponding bounds. The element at `end` is not
+  included.
+- `range start end step` — generate an integer list that includes `end`
+  when the steps reach it.
+- `split string delimiter` — break a string into a list of pieces. An
+  empty delimiter splits it into characters.
+- `join list separator` — assemble a list into a string. A nested list is
+  an error.
 - `map f list`, `fold f accum list`, `reverse list`, `filter pred list`
   — provided by the standard library.
 
@@ -404,11 +436,14 @@ passes the matches as separate arguments.
   function or built-in. A trailing `...` denotes a varargs tail. The
   completion-specific parameter types `file`, `directory`, `path`, and
   `executable` are runtime strings with a more precise editor meaning.
-- `typeof v` — the runtime type of `v`.
+- `typeof v` — the runtime type of `v`: `symbol`, `string`, `list`,
+  `lambda`, `void` or `error`.
 
 ### Interpreter state
 
-- `eval tree` — evaluate a parsed tree.
+- `eval tree` — evaluate a parsed tree. The result does not depend on how
+  the tree was reached: a literal, a function argument and a list built
+  with `cons` all evaluate alike.
 - `start-eval-server port` — expose an evaluation endpoint over HTTP on
   the given port.
 - `sleep ms` — pause for the specified number of milliseconds.
@@ -472,6 +507,81 @@ compact and deterministic: elements retain source order and no insignificant
 whitespace is emitted.
 
 
+## Comparison with the Go implementation
+
+The reference reviewed here is [`donomii/racketprogs` at
+`a5a31e8a80099a543720b13d090fbe43cfdcf765`][go-revision], the repository HEAD
+when this comparison was made. It is the older Go implementation, not the
+self-hosted `xsh` binary built by this repository. The findings below come from
+source inspection; they are not claims that the Go CLI passed the tests in
+this repository. A direct `GO111MODULE=off go test ./xsh ./autoparser` could
+compile `autoparser`, but could not build `xsh` without its unvendored
+`github.com/donomii/goof` and `github.com/pterm/pterm` dependencies. The checkout
+uses relative imports and has no `xsh/go.mod`.
+
+**Shared design and implementation boundaries**
+
+The Go [evaluator][go-evaluator] implements `treeReduce`, `eval`,
+`blockReduce`, argument substitution and `ScopeBarrier` directly. Brace lists
+are left unevaluated, bracket calls reduce before their enclosing call, and
+`func`/`proc` definitions are installed dynamically. Named functions are looked
+up before built-ins; redefining one replaces its map entry. `return` and `id`
+are identities, not early exits. `$NAME` is resolved when its node is reduced,
+so an unevaluated function body reads the value at call time. The self-hosted
+interpreter instead uses explicit environments and closure values; shared
+syntax does not establish identical scoping or error behavior.
+
+| Contract or feature | Go implementation at the reference revision |
+|---|---|
+| String escapes and comments | [The parser][go-parser] removes a backslash before the next character, so `"\n"` contains `n`. It recognizes `#` comments, but `ParseXSH` does not install a `/* … */` comment rule. `Stringify` also prints `Found string: …` diagnostics to stdout. |
+| No variable expansion in quoted strings | `treeReduce` checks `S(v)` for a leading `$` without checking whether the node was quoted. Thus a whole quoted value beginning with `$` is also treated as a variable reference; this is not interpolation within arbitrary text. |
+| Numbers retain their spelling | Bare numbers remain raw text until an operation converts them. `010` is not an octal literal. [Integer conversion][go-converters] uses decimal `strconv.Atoi`, with host-sized `int`, and ignores its error; floating conversion also ignores errors. |
+| Strict arithmetic and conditions | Invalid integer text such as `1.5` converts to zero, so `[+ 1.5 2]` produces `2`. Integer division by zero panics. `if` uses the same unchecked integer conversion, so non-numeric conditions are false. These are not recoverable language error values. |
+| `if` requires `else` | A two-argument `if` is accepted. A false condition without an else returns void and emits a warning. `when` is not provided. |
+| Structural `eq` | [The built-in][go-builtins] compares `S(a)` and `S(b)` only. Ordinary brace lists have empty string/raw fields, so distinct lists such as `{a}` and `{b}` compare equal. |
+| Boolean and floating results | `nand` is false only when both operands have the exact text `1`; `[nand 2 2]` is `1`. Floating results use Go's `%v` formatting, including `0.30000000000000004` for `[+. 0.1 0.2]`. |
+| Named and anonymous varargs | Named `func`/`proc` calls collect a trailing `rest ...` parameter into a list. Direct lambda calls only check exact parameter count and do not implement that collection. Arity failures can exit the process; `ReplaceArg` itself panics on unequal counts. |
+| Hygienic substitution and `eval` | Substitution marks copied arguments with scope barriers, and reduction stops at a barrier. `RunTree` does not remove those barriers, so source inspection does not establish the contract that literal and substituted trees always behave alike under `eval`. `checkArgs` also rejects overlapping nested lambda parameter names by exiting. |
+| Type signatures and `typeof` | Built-in signatures check arity, but type mismatches only warn and execution continues. The `type` built-in calls `SetType(s, f, types)` with `f == "type"`, so it overwrites the signature for `type`, not the named target. There is no `typeof` built-in. Internal `typeOf` calls both raw words and nonempty quoted values `string`, and empty quoted text falls through to `void`. |
+| String-only globals and unset variables | `set` uses `S(value)` without rejecting lists, so a normal brace list stores an empty string. A missing variable exits 1; an empty environment variable also counts as missing unless present in `State.Globals`. |
+| String/list `length` and `empty?` | Signatures expect lists. `length` counts `Node.List`, so a string yields zero after a type warning. `empty?` treats every node with a nil list, including a nonempty string, as empty. |
+| Checked list bounds | `lindex`, `lset` and `lrange` directly index/slice Go arrays. Out-of-range access panics. `lrange` supports `start` and exclusive `end`; `lset` mutates the list's backing slice. |
+| `join` rejects nested lists | `ListToStrings` detects a nested list, but `join` discards its error and joins the returned nil slice, yielding an empty string. |
+| Standard library | [The Go stdlib][go-stdlib] provides `map`, `fold`, `reverse`, `range` and Boolean helpers. It lacks `filter`, dicts, string-find/replace and JSON encode/decode. Its `map` only stops at length one, so an empty input reaches an out-of-range `lindex`. |
+| `TreeToJson` produces valid JSON | The Go serializer manually concatenates values, omits commas and does not correctly escape strings. Its output is not the JSON contract above. |
+
+**Processes, interactive use and embedding**
+
+| Contract or feature | Go implementation at the reference revision |
+|---|---|
+| Captured `{exit-code stdout stderr}` | `runWithGuardianCapture` returns one stdout string; the external-command fallback wraps it as a string node. There is no result triple. On Unix, the [guardian][go-guardian] noninteractive path prints the capture and exits 0 even when the child call reports an error. Interpreter-side launch errors can exit 1. |
+| Statement-position PTY and disconnected stdin | `ShellEval` selects interactive execution at the appropriate reduction level; file execution uses `Eval` and capture mode. The [Unix PTY helper][go-pty] puts the terminal in raw mode and copies stdin to the child. There is no specified scrollback-pane routing or disconnected-input policy. `run` uses the interactive guardian path. |
+| List arguments splice into external argv | `ListToStrings(command)` rejects list arguments; the fallback logs the conversion error and returns void. It does not flatten lists into argv. |
+| Shell and process vocabulary | `run`, `cd`, `..`, `shell` and `sleep` exist. `pipe`, `glob`, `files`, `cwd`, `pwd`, `dirs`, `prompt`, `now`, `hostname`, `user`, `clear`, `last-exit-code`, `background`, `jobs`, `wait`, `follow`, `kill`, `stop`, `cont`, `bg` and `fg` have no built-in or stdlib definition. Such names fall through to external-command lookup; a system program with the same name does not implement the specified xsh contract. Auto-cd is absent. |
+| Startup and script paths | [The CLI][go-cli] loads its embedded stdlib and evaluates the supplied filename directly. It does not set `XSH_SCRIPT_DIR` or load `.xshrc`. `run-tests.xsh` and `cross-build.xsh` are absent from this Go checkout as well as this repository. |
+| Interactive completion | The Go CLI uses `lined`, history and completion callbacks. Its TAB handler inserts a completion immediately, F5 recomputes completion, and F2 has an empty handler; it does not implement the popup engagement and key contract in the Interaction section. |
+| Platform guarantees | Both Linux and Darwin have PTY helpers. The guardian's Windows branch uses a different raw-console/start path; the described post-start console-ignore policy is not implemented here. These source observations do not verify Windows console behavior or cross-buildability. |
+| Evaluation server | There is no `start-eval-server` definition or HTTP evaluation endpoint in the Go xsh sources. |
+| Go embedding | `New`, `Eval`, `Parse`, `RunTree` and `State.ExtraBuiltins` exist. The extra-built-ins callback runs after named-function lookup but **before** ordinary built-ins, so it can intercept built-in names as well as external fallback. |
+| C embedding contract | [The Go C bridge][go-bridge] exports only `XshInit` and `XshEval`, using one global state pointer. It has no `XshLastError`, `XshFree`, `XshClose`, mutex or panic recovery; evaluating before initialization panics. Returned `C.CString` allocations have no exported release helper. The safer interface described below is a target contract, not this bridge's current ABI. |
+
+The comparison records compatibility gaps; it does not redefine the intended
+contract to preserve accidental Go behavior. In particular, Go's permissive
+numeric conversion, list equality and process exits should not be used as
+conformance expectations for the compiler.
+
+[go-revision]: https://github.com/donomii/racketprogs/tree/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh
+[go-evaluator]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/main.go
+[go-builtins]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/builtins.go
+[go-converters]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/typeconverters.go
+[go-parser]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/autoparser/main.go
+[go-stdlib]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/stdlib.xsh
+[go-guardian]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xshguardian/main.go
+[go-pty]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xshguardian/platform_darwin.go
+[go-cli]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/xsh/main.go
+[go-bridge]: https://github.com/donomii/racketprogs/blob/a5a31e8a80099a543720b13d090fbe43cfdcf765/xsh/cmd/libxsh/libxsh.go
+
+
 ## Execution model: `xsh` vs `xshc`
 
 XSH has two execution engines in this repository:
@@ -479,21 +589,88 @@ XSH has two execution engines in this repository:
 - **`xsh`** ([selfhost/xsh_interp.xsh](selfhost/xsh_interp.xsh)) — the interactive shell and interpreter.
 - **`xshc`** ([selfhost/xshc.xsh](selfhost/xshc.xsh)) — the self-hosted ahead-of-time compiler, with a C11 backend ([compiler/runtime/xsh_rt.h](compiler/runtime/xsh_rt.h)) and a zero-dependency Rust `std` backend ([compiler/runtime/xsh_rt.rs](compiler/runtime/xsh_rt.rs), invoked via `-rs` / `-emit-rs`).
 
-The interactive `xsh` binary is itself produced by compiling `selfhost/xsh_interp.xsh` with `xshc`. Both engines implement the same source syntax and core value semantics, but their execution models differ in several deliberate ways:
+The interactive `xsh` binary is itself produced by compiling `selfhost/xsh_interp.xsh` with `xshc`. The table compares how they run a program; the places where compiled programs depart from this specification are listed after it.
 
 | Aspect | `xsh` (Interpreter) | `xshc` (AOT Compiler) |
 |---|---|---|
 | **Evaluation mechanism** | Parses source into a homoiconic AST and recursively evaluates statements and `[...]` sub-expressions at runtime (`eval_stmt`, `eval_expr`). | Lexes and parses once at compile time, lowers the AST directly to C11 or Rust source, and compiles to a native binary (`clang -O2` or `rustc -O`). |
 | **Lexical binding (`func`, `with`, lambdas)** | Conceptual model is hygienic textual substitution with scope barriers; the self-hosted interpreter realizes this by threading an explicit lexical environment (`env`) and capturing it in first-class closure values. | Compiled directly to native C/Rust local `XVal` variables resolved statically via a compile-time symbol table (`env_lookup`). Zero runtime environment lookup. |
 | **Global variables (`$NAME`, `set`)** | Dynamic process-environment namespace; `$NAME` resolves at evaluation time. | Same: `$NAME` emits a runtime environment lookup (`xsh_getenv_req`), and `set` mutates the process environment. |
-| **Call dispatch & shadowing** | Dynamic lookup on every call: lexical `env` → runtime `fenv` (user `func`/`proc`, able to shadow built-ins and be redefined in the REPL) → built-in → `PATH` external command. | Static lookup at compile time: top-level `func`/`proc` definitions are collected upfront into a static table and emit direct native calls (`fn_<name>(...)`); known built-ins emit direct runtime calls; unknown heads emit external command execution. No runtime function redefinition. |
+| **Call dispatch & shadowing** | Dynamic lookup on every call: lexical `env` → runtime `fenv` (user `func`/`proc`, able to shadow built-ins and be redefined in the REPL) → built-in → `PATH` external command. | A head that is a local variable or a `[...]` expression is called as a value at run time (`xsh_call_value`). Other heads are looked up at compile time: top-level `func` definitions emit direct native calls and shadow built-ins; known built-ins emit direct runtime calls; unknown heads run an external command. Functions are also registered by name, so a name can be passed as a value. No runtime function redefinition. |
 | **Recursion & stack** | Each recursive call consumes an interpreter evaluation frame. | **Self-tail-call optimization (TCO)**: tail-position self-recursion through `if`/`else`, `with`, and final statements compiles to a native loop (`goto xsh_tco` in C11, `loop { ... continue; }` in Rust) using O(1) stack space. |
-| **Lambdas & higher-order functions** | First-class runtime closures: lambdas can be stored in lists, returned from functions, passed anywhere, and invoked in call head position. | `map`, `filter`, `fold`, and `foreach` with literal lambda blocks (`{ x \| ... }`) are lowered inline into native loops with zero closure allocation. General first-class closures escaping their call site are an interpreter feature rather than an AOT target. |
+| **Lambdas & higher-order functions** | First-class values. An interpreted lambda is a compiled lambda that holds its parameters, body and environment. | First-class values. Each lambda becomes a native function and a closure value holding copies of the outer variables it uses. `map`, `filter` and `fold` call whatever function value they are given. |
 | **Runtime `eval` & REPL** | Full interactive REPL with fish-style autosuggestions, syntax highlighting, history, Tab completion, `try`-guarded line evaluation, and runtime `eval`. | Standalone ahead-of-time executable; no REPL loop unless the compiled program implements one (as `xsh_interp.xsh` does). |
-| **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: per-context arena allocator (`XCtx.arena`) with tail-call live-root compaction (`xsh_tco_live_in` / `xsh_tco_live_out`). **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, and `Rc<Vec<XVal>>` lists for O(1) clones with no arena bookkeeping. |
+| **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: every function and lambda call has its own arena, destroyed when the call returns, with compaction of live values in tail-call loops and `fold`. **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, `Rc<Vec<XVal>>` lists and `Rc<XClosure>` lambdas for O(1) clones with no arena bookkeeping. |
 | **Error handling (`try`)** | `try { body } { err \| handler }` catches runtime errors as strings; top-level REPL lines are wrapped in `try` so errors never kill the shell. | **C11 backend**: `setjmp`/`longjmp` + `pending_err` unwind to the nearest `try` handler (or `main` exit 1). **Rust backend**: `Result<XVal, String>` with `?` propagation and `match` on `try`. |
-| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust) and POSIX `pipe-exec`, with no guardian daemon. |
+| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust), without the guardian for ordinary external calls. The C runtime's `run` built-in uses `xshguardian`. `pipe` takes lambda and program stages; the Rust backend runs them one after another. |
 | **Boolean `and` / `or`** | Eager (functions built on `nand` in `stdlib.xsh`); both operands always evaluate. | Eager (operands evaluate before boolean combination); use nested `if` when short-circuiting is needed. |
+
+In C-compiled programs, a function or lambda passes small values directly and larger immutable values by pointer.
+Each call releases its own arena. When a call returns, it copies only the parts of the return value
+stored in its arena into the caller's arena. When a tail-call loop resets its arena, it copies only live
+storage that arena owns. A new list or closure retains pointers to values created by its caller.
+
+In the C backend, a built-in `eq` used directly as an `if` or `when` condition compares its operands
+without allocating a result string. A one-byte `substr` result uses immutable shared storage.
+For lists, `fold {acc item | cons item acc} right [reverse left]` constructs the combined element array
+in one allocation when `cons` resolves to the built-in. An empty left list returns the accumulator directly.
+
+### Differences between this specification and `xshc`
+
+Each entry was checked by compiling and running a small program on both backends. Entries marked "Not specified" record where the two backends disagree and this specification does not say which is right. A name the compiler does not know is compiled as an external command, so a missing built-in either fails with `could not find NAME in PATH` or runs a system program of the same name.
+
+**Functions and lambdas**
+
+| Specification | C11 backend | Rust backend |
+|---|---|---|
+| `proc` defines a function. | Not supported: `proc` is run as an external command. | Same as C11. |
+| A `func` inside another body defines the function when it runs. | Ignored. Only top-level definitions are compiled, and they can be called before the line that defines them. | Same as C11. |
+| A later definition replaces an earlier one, including one from the standard library. | The build fails with a duplicate definition error. | Same as C11. |
+
+**Values and variables**
+
+| Specification | C11 backend | Rust backend |
+|---|---|---|
+| The contents of `{a b c}` are not evaluated. | They are evaluated: `{[+ 1 2] $HOME}` holds `3` and the home directory. | Same as C11. |
+| A number keeps its text. | Leading zeros mean octal: `010` prints `8` and `02134` prints `1116`. `-0` prints `0`. | Leading zeros are dropped: `010` prints `10`. `-0` prints `0`. |
+| A bare number may have any size. | One outside the signed 64-bit range fails to build. | Same as C11. |
+| Reading an unset variable is an error that does not end the interpreter. | Raises a catchable error; without `try`, ends the program with exit code 1 and a message. | Gives an empty string and no error. |
+| `set` accepts only a string value. | Matches. | Accepts a list and stores its printed text. |
+| Not specified: `puts` of void. | Prints `void`. | Prints nothing. |
+
+**Control flow and errors**
+
+| Specification | C11 backend | Rust backend |
+|---|---|---|
+| `if` without `else` is an error. | Accepted: a false condition does nothing. | Same as C11. |
+| Type signatures are checked before a call. | `type` is run as an external command and no signature is checked: `[length 5]` gives `1`. | Same as C11. |
+| `eval` evaluates a tree. | Not supported. | Not supported. |
+| `with` reports too few values. | The compiler itself stops with `lindex: index 1 out of range for list of length 1`. | Same as C11. |
+
+**Arithmetic and logic**
+
+| Specification | C11 backend | Rust backend |
+|---|---|---|
+| `+` and `-` take two arguments. | Matches. | Accept other counts: `[+ 1 2 3]` is `6` and `[- 5]` is `-5`. |
+| Not specified: `nand` of numbers other than `0` and `1`. | True unless both arguments are `1`: `[nand 2 2]` is `1`. | False for any two nonzero numbers: `[nand 2 2]` is `0`. |
+| Not specified: how floating-point results are printed. | Rounded to 15 significant digits: `[+. 0.1 0.2]` is `0.3`. | Shortest exact form: `0.30000000000000004`. |
+| Not specified: the message when an integer operation is given a float. | Names the matching float operators. | Says only that the value is not an integer. |
+
+**Commands and the shell**
+
+| Specification | C11 backend | Rust backend |
+|---|---|---|
+| `pipe` stages run at the same time. | Matches. | Stages run one after another, each with its whole input ready. |
+| `prompt`, `help`, `start-eval-server` | Not supported. | Not supported. |
+| `tron`, `troff`, `dron`, `droff`, and `trace`, `debug`, `inform`, `warn`, `errors`, `helpful` | Not supported. | Not supported. |
+| `glob`, `now`, `hostname`, `user`, `dirs`, `clear`, `sleep` | Supported, but `now` honours only the layouts `15:04:05`, `2006` and `2006-01-02`; any other gives the full date and time. | Not built in. `hostname`, `clear` and `sleep` run the system programs, so `sleep` counts seconds instead of milliseconds. The rest fail. |
+| `run`, `background`, `jobs`, `wait`, `follow`, `kill`, `stop`, `cont`, `bg`, `fg` | Supported. `run` needs `xshguardian` and a terminal. | Not built in. |
+| A bare directory name changes into it. | Matches. | Not supported. |
+| A top-level external program runs on a pseudo-terminal through the guardian. | Runs directly and shares the program's own input and output. | Same as C11. |
+
+The compiler does not load the standard library. `map`, `filter`, `fold`, `reverse`, `range`, `and`, `or` and `not` are built in. A program that uses any other library function, such as those for dicts and JSON, must include `stdlib.xsh` in its source, without the line `type lines string list`.
+
+Both backends also provide words that this specification does not otherwise define, including `try`, `argv`, `getenv`, `readline`, `writefile`, `ord`, `substr`, `realpath`, `file-exists?`, `exec-cmd`, `try-exec-cmd` and `pipe-exec`. `try { body } { err | handler }` catches a missing external command on the Rust backend but not on the C11 backend.
 
 
 ## Interaction
