@@ -1,6 +1,7 @@
 // xsh_rt.rs — Zero-dependency Rust std runtime for xshc (-rs / -emit-rs backend)
 #![allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unreachable_code)]
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -16,12 +17,27 @@ pub enum XVal {
     Str(Rc<[u8]>),
     Sym(Rc<[u8]>),
     List(Rc<Vec<XVal>>),
+    Lambda(Rc<XClosure>),
+}
+
+pub type XClosureFn = fn(&mut XCtx, &[XVal], &[XVal]) -> Result<XVal, String>;
+
+/// A lambda: its code, and copies of the outer variables it uses.
+#[derive(Debug)]
+pub struct XClosure {
+    pub func: XClosureFn,
+    pub arity: usize,
+    pub variadic: bool,
+    pub bare_ellipsis: bool,
+    pub params: &'static str,
+    pub caps: Vec<XVal>,
 }
 
 pub struct XCtx {
     pub last_exit_code: i64,
     pub args: Vec<String>,
     pub script_dir: String,
+    pub funcs: HashMap<&'static str, XVal>,
 }
 
 impl XCtx {
@@ -38,6 +54,7 @@ impl XCtx {
             last_exit_code: 0,
             args,
             script_dir,
+            funcs: HashMap::new(),
         }
     }
 }
@@ -48,6 +65,10 @@ pub fn xval_float(f: f64) -> XVal { XVal::Float(f) }
 pub fn xval_str(s: &[u8]) -> XVal { XVal::Str(Rc::from(s)) }
 pub fn xval_sym(s: &[u8]) -> XVal { XVal::Sym(Rc::from(s)) }
 pub fn xval_list(xs: Vec<XVal>) -> XVal { XVal::List(Rc::new(xs)) }
+
+pub fn xval_lambda(func: XClosureFn, arity: usize, variadic: u8, bare_ellipsis: u8, params: &'static str, caps: Vec<XVal>) -> XVal {
+    XVal::Lambda(Rc::new(XClosure { func, arity, variadic: variadic != 0, bare_ellipsis: bare_ellipsis != 0, params, caps }))
+}
 
 pub fn xval_to_bytes(v: &XVal) -> Vec<u8> {
     match v {
@@ -65,6 +86,7 @@ pub fn xval_to_bytes(v: &XVal) -> Vec<u8> {
             out.push(b'}');
             out
         }
+        XVal::Lambda(l) => format!("{{{} | ...}}", l.params).into_bytes(),
     }
 }
 
@@ -111,6 +133,7 @@ pub fn xsh_typeof_str(v: &XVal) -> &'static str {
         XVal::Str(_) => "string",
         XVal::Sym(_) => "symbol",
         XVal::List(_) => "list",
+        XVal::Lambda(_) => "lambda",
     }
 }
 
@@ -120,6 +143,10 @@ pub fn xsh_eq_vals(a: &XVal, b: &XVal) -> bool {
             la.len() == lb.len() && la.iter().zip(lb.iter()).all(|(x, y)| xsh_eq_vals(x, y))
         }
         (XVal::List(_), _) | (_, XVal::List(_)) => false,
+        (XVal::Lambda(la), XVal::Lambda(lb)) => {
+            la.func as usize == lb.func as usize && la.caps.iter().zip(lb.caps.iter()).all(|(x, y)| xsh_eq_vals(x, y))
+        }
+        (XVal::Lambda(_), _) | (_, XVal::Lambda(_)) => false,
         (XVal::Int(ia), XVal::Int(ib)) => ia == ib,
         _ => xval_to_bytes(a) == xval_to_bytes(b),
     }
@@ -231,61 +258,213 @@ pub fn xsh_exec_external(ctx: &mut XCtx, head: &XVal, args: &[XVal], mode: u8) -
     }
 }
 
-fn xsh_pipe_exec(ctx: &mut XCtx, stages: &XVal, capture: bool) -> Result<XVal, String> {
-    let stgs = xval_to_list(stages, "pipe-exec")?;
-    if stgs.is_empty() { return Ok(XVal::Void); }
-    if stgs.len() == 1 {
-        let cmd = xval_to_list(&stgs[0], "pipe")?;
-        if cmd.is_empty() { return Ok(XVal::Void); }
-        return xsh_exec_external(ctx, &cmd[0], &cmd[1..], if capture { 0 } else { 1 });
+fn xsh_call_lambda(ctx: &mut XCtx, l: &XClosure, args: &[XVal]) -> Result<XVal, String> {
+    if l.bare_ellipsis {
+        return Err("varargs '...' needs a preceding parameter name to collect into, e.g. {first rest ...}".to_string());
     }
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
-    let mut prev_out: Option<Stdio> = None;
-    let mut children = Vec::with_capacity(stgs.len());
-    let n = stgs.len();
-    for (i, stg) in stgs.iter().enumerate() {
-        let cmd = xval_to_list(stg, "pipe")?;
-        if cmd.is_empty() { continue; }
-        let hstr = xval_to_string(&cmd[0]);
-        let mut flat = Vec::new();
-        xsh_flatten_args(&cmd[1..], &mut flat);
-        let mut c = Command::new(&hstr);
-        c.args(&flat);
-        if let Some(p) = prev_out.take() { c.stdin(p); }
-        if i + 1 < n || capture {
-            c.stdout(Stdio::piped());
-        } else {
-            c.stdout(Stdio::inherit());
+    if l.variadic {
+        let fixed = l.arity - 1;
+        if args.len() < fixed {
+            return Err(format!("Mismatched args: expected at least {}, received {}", fixed, args.len()));
         }
-        let mut child = c.spawn().map_err(|_| format!("pipe: could not find {} in PATH", hstr))?;
-        if i + 1 < n {
-            if let Some(out) = child.stdout.take() {
-                prev_out = Some(Stdio::from(out));
+        let mut bound = args[..fixed].to_vec();
+        bound.push(xval_list(args[fixed..].to_vec()));
+        return (l.func)(ctx, &l.caps, &bound);
+    }
+    if args.len() != l.arity {
+        return Err(format!("Mismatched lambda args: expected {}, received {}", l.arity, args.len()));
+    }
+    (l.func)(ctx, &l.caps, args)
+}
+
+/// Calls a value: a lambda, or the name of a function, builtin or program.
+pub fn xsh_call_value(ctx: &mut XCtx, callee: &XVal, args: &[XVal], mode: u8) -> Result<XVal, String> {
+    if let XVal::Lambda(l) = callee {
+        return xsh_call_lambda(ctx, l, args);
+    }
+    if matches!(callee, XVal::List(_) | XVal::Void) {
+        return Err(format!("cannot call a value of type {}", xsh_typeof_str(callee)));
+    }
+    let name = xval_to_string(callee);
+    if name.is_empty() { return Ok(XVal::Void); }
+    if let Some(XVal::Lambda(l)) = ctx.funcs.get(name.as_str()).cloned() {
+        return xsh_call_lambda(ctx, &l, args);
+    }
+    xsh_call_named_builtin(ctx, &name, args, mode)
+}
+
+fn xsh_expect_args(name: &str, args: &[XVal], want: usize) -> Result<(), String> {
+    if args.len() == want { Ok(()) } else { Err(format!("Mismatched args to {}", name)) }
+}
+
+enum XFrame { Line, Record(Vec<u8>), Chunk(usize), Slurp, Read }
+
+fn xsh_pipe_split(data: &[u8], frame: &XFrame) -> Vec<Vec<u8>> {
+    let rune_end = |start: usize, size: usize| {
+        let mut end = (start + size).min(data.len());
+        while end < data.len() && end > start && data[end] & 0xC0 == 0x80 { end -= 1; }
+        if end == start {
+            end = (start + size).min(data.len());
+            while end < data.len() && data[end] & 0xC0 == 0x80 { end += 1; }
+        }
+        end
+    };
+    match frame {
+        XFrame::Slurp => vec![data.to_vec()],
+        XFrame::Read | XFrame::Chunk(_) => {
+            let size = if let XFrame::Chunk(n) = frame { *n } else { 4096 };
+            let mut out = Vec::new();
+            let mut start = 0;
+            while start < data.len() {
+                let end = rune_end(start, size);
+                out.push(data[start..end].to_vec());
+                start = end;
             }
+            out
         }
-        children.push(child);
-    }
-    let mut out_bytes = Vec::new();
-    if capture {
-        if let Some(last) = children.last_mut() {
-            if let Some(mut out) = last.stdout.take() {
-                let _ = out.read_to_end(&mut out_bytes);
+        XFrame::Line | XFrame::Record(_) => {
+            let delim: &[u8] = if let XFrame::Record(d) = frame { d } else { b"\n" };
+            let mut out = Vec::new();
+            let mut start = 0;
+            let mut i = 0;
+            while i + delim.len() <= data.len() {
+                if &data[i..i + delim.len()] == delim {
+                    out.push(data[start..i].to_vec());
+                    i += delim.len();
+                    start = i;
+                } else {
+                    i += 1;
+                }
             }
+            if start < data.len() { out.push(data[start..].to_vec()); }
+            if matches!(frame, XFrame::Line) {
+                for line in &mut out {
+                    if line.last() == Some(&b'\r') { line.pop(); }
+                }
+            }
+            out
         }
     }
-    let mut last_rc = 0i64;
-    for (i, mut ch) in children.into_iter().enumerate() {
-        if let Ok(st) = ch.wait() {
-            if i + 1 == n { last_rc = st.code().unwrap_or(1) as i64; }
-        }
-    }
-    ctx.last_exit_code = last_rc;
-    if capture {
-        Ok(xval_list(vec![XVal::Int(last_rc), xval_str(&out_bytes), xval_str(b"")]))
+}
+
+fn xsh_pipe_lambda(ctx: &mut XCtx, l: &XClosure, frame: XFrame, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut results = Vec::new();
+    if l.arity == 0 && input.is_none() && matches!(frame, XFrame::Read) {
+        results.push(xsh_call_lambda(ctx, l, &[])?);
     } else {
-        Ok(XVal::Void)
+        if l.arity != 1 {
+            return Err(format!("function stage expects 1 parameter, got {}", l.arity));
+        }
+        for piece in xsh_pipe_split(&input.unwrap_or_default(), &frame) {
+            results.push(xsh_call_lambda(ctx, l, &[xval_str(&piece)])?);
+        }
     }
+    let mut out = Vec::new();
+    for v in &results {
+        if matches!(v, XVal::List(_) | XVal::Lambda(_)) {
+            return Err(format!("function stage returned a {}, expected string", xsh_typeof_str(v)));
+        }
+        out.extend_from_slice(&xval_to_bytes(v));
+    }
+    Ok(out)
+}
+
+/// Runs one program stage with all of its input ready. `stream` leaves its output on this program's stdout.
+fn xsh_pipe_program(ctx: &mut XCtx, words: &[XVal], input: Option<Vec<u8>>, stream: bool) -> Result<Vec<u8>, String> {
+    let dispos = if words.len() > 1 { xval_to_bytes(&words[0]) } else { Vec::new() };
+    let (merge, mute) = (dispos == b"merge", dispos == b"mute");
+    let words = if merge || mute { &words[1..] } else { words };
+    let head = xval_to_string(&words[0]);
+    let mut flat = Vec::new();
+    xsh_flatten_args(&words[1..], &mut flat);
+    let mut cmd = Command::new(&head);
+    cmd.args(&flat).stdin(Stdio::piped());
+    let mut merged = None;
+    if merge {
+        let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+        cmd.stdout(writer.try_clone().map_err(|e| e.to_string())?).stderr(writer);
+        merged = Some(reader);
+    } else {
+        if !stream { cmd.stdout(Stdio::piped()); }
+        if mute { cmd.stderr(Stdio::null()); }
+    }
+    let mut child = cmd.spawn().map_err(|_| format!("external pipe stage could not find command \"{}\" in PATH", head))?;
+    drop(cmd);
+    let mut stdin = child.stdin.take();
+    let feeder = std::thread::spawn(move || {
+        if let (Some(pipe), Some(data)) = (stdin.as_mut(), input) { let _ = pipe.write_all(&data); }
+    });
+    let mut out = Vec::new();
+    if let Some(mut reader) = merged {
+        let _ = reader.read_to_end(&mut out);
+    } else if let Some(mut reader) = child.stdout.take() {
+        let _ = reader.read_to_end(&mut out);
+    }
+    let _ = feeder.join();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    ctx.last_exit_code = status.code().unwrap_or(1) as i64;
+    Ok(out)
+}
+
+/// Runs the stages of a pipe one after another; a lambda cannot move to another thread.
+fn xsh_pipe_values(ctx: &mut XCtx, stages: &[XVal], capture: bool) -> Result<XVal, String> {
+    if stages.is_empty() { return Err("pipe requires at least one stage".to_string()); }
+    let _ = io::stdout().flush();
+    let mut data: Option<Vec<u8>> = None;
+    for (i, stage) in stages.iter().enumerate() {
+        let single = [stage.clone()];
+        let words: &[XVal] = if let XVal::List(xs) = stage { xs } else { &single };
+        if words.is_empty() { return Err("pipe: a stage is empty".to_string()); }
+        let mut lambda = None;
+        let mut frame = XFrame::Read;
+        if words.len() == 1 {
+            lambda = match &words[0] {
+                XVal::Lambda(l) => Some(Rc::clone(l)),
+                other if !matches!(stage, XVal::List(_)) => match ctx.funcs.get(xval_to_string(other).as_str()) {
+                    Some(XVal::Lambda(l)) => Some(Rc::clone(l)),
+                    _ => None,
+                },
+                _ => None,
+            };
+        } else if let Some(XVal::Lambda(l)) = words.last() {
+            let kind = xval_to_string(&words[0]);
+            let sized = words.len() == 3;
+            let found = match kind.as_str() {
+                "each-line" if !sized => Some(XFrame::Line),
+                "slurp" if !sized => Some(XFrame::Slurp),
+                "each-record" if words.len() <= 3 => {
+                    let delim = if sized { xval_to_bytes(&words[1]) } else { b"\n\n".to_vec() };
+                    if delim.is_empty() { return Err("each-record: the delimiter must not be empty".to_string()); }
+                    Some(XFrame::Record(delim))
+                }
+                "each-chunk" if words.len() <= 3 => {
+                    let size = if sized { xval_to_int(&words[1], "each-chunk")? } else { 4096 };
+                    if size <= 0 { return Err("each-chunk: the byte count must be positive".to_string()); }
+                    Some(XFrame::Chunk(size as usize))
+                }
+                _ => None,
+            };
+            if let Some(f) = found {
+                frame = f;
+                lambda = Some(Rc::clone(l));
+            }
+        }
+        let last = i + 1 == stages.len();
+        let result = match lambda {
+            Some(l) => {
+                let out = xsh_pipe_lambda(ctx, &l, frame, data.take());
+                if last { ctx.last_exit_code = 0; }
+                out
+            }
+            None => xsh_pipe_program(ctx, words, data.take(), last && !capture),
+        };
+        data = Some(result.map_err(|e| format!("pipe stage {} failed: {}", i, e))?);
+    }
+    let out = data.unwrap_or_default();
+    if capture { return Ok(xval_str(&out)); }
+    let _ = io::stdout().write_all(&out);
+    let _ = io::stdout().flush();
+    Ok(XVal::Void)
 }
 
 pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u8) -> Result<XVal, String> {
@@ -499,6 +678,9 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
         }
         "set" => {
             let k = xval_to_string(&args[0]);
+            if matches!(args[1], XVal::Lambda(_)) {
+                return Err("set: value must be a string, got a lambda".to_string());
+            }
             let v = xval_to_string(&args[1]);
             env::set_var(&k, &v);
             Ok(XVal::Void)
@@ -583,8 +765,54 @@ pub fn xsh_call_named_builtin(ctx: &mut XCtx, name: &str, args: &[XVal], mode: u
         }
         "pipe-exec" => {
             let cap = args.len() >= 2 && xval_to_int(&args[1], "pipe-exec")? != 0;
-            xsh_pipe_exec(ctx, &args[0], cap)
+            let out = xsh_pipe_values(ctx, &xval_to_list(&args[0], "pipe-exec")?, cap)?;
+            if !cap { return Ok(out); }
+            Ok(xval_list(vec![XVal::Int(ctx.last_exit_code), out, xval_str(b"")]))
         }
+        "pipe" => xsh_pipe_values(ctx, args, mode == 0),
+        "map" => {
+            xsh_expect_args(name, args, 2)?;
+            let xs = xval_to_list(&args[1], "map")?;
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs.iter() { out.push(xsh_call_value(ctx, &args[0], std::slice::from_ref(x), 0)?); }
+            Ok(xval_list(out))
+        }
+        "filter" => {
+            xsh_expect_args(name, args, 2)?;
+            let xs = xval_to_list(&args[1], "filter")?;
+            let mut out = Vec::new();
+            for x in xs.iter() {
+                let keep = xsh_call_value(ctx, &args[0], std::slice::from_ref(x), 0)?;
+                if xval_to_int(&keep, "filter")? != 0 { out.push(x.clone()); }
+            }
+            Ok(xval_list(out))
+        }
+        "fold" => {
+            xsh_expect_args(name, args, 3)?;
+            let xs = xval_to_list(&args[2], "fold")?;
+            let mut acc = args[1].clone();
+            for x in xs.iter() { acc = xsh_call_value(ctx, &args[0], &[acc, x.clone()], 0)?; }
+            Ok(acc)
+        }
+        "reverse" => {
+            xsh_expect_args(name, args, 1)?;
+            xsh_reverse_val(&args[0])
+        }
+        "range" => {
+            xsh_expect_args(name, args, 3)?;
+            xsh_range_loop(xval_to_int(&args[0], name)?, xval_to_int(&args[1], name)?, xval_to_int(&args[2], name)?)
+        }
+        "and" | "or" => {
+            xsh_expect_args(name, args, 2)?;
+            let (a, b) = (xval_to_int(&args[0], name)? != 0, xval_to_int(&args[1], name)? != 0);
+            Ok(XVal::Int(if if name == "and" { a && b } else { a || b } { 1 } else { 0 }))
+        }
+        "not" => {
+            xsh_expect_args(name, args, 1)?;
+            Ok(XVal::Int(if xval_to_int(&args[0], name)? == 0 { 1 } else { 0 }))
+        }
+        "id" | "return" => args.first().cloned().ok_or_else(|| format!("{} expects at least 1 argument(s)", name)),
+        "seq" => Ok(args.last().cloned().unwrap_or(XVal::Void)),
         _ => xsh_exec_external(ctx, &xval_str(name.as_bytes()), args, mode),
     }
 }

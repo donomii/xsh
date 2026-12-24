@@ -52,7 +52,9 @@ The interpreter distinguishes:
   accepted wherever a number is expected.
 - **String** — a quoted text value.
 - **List** — an ordered collection of atoms, written `{ … }`.
-- **Lambda** — a parameterised, unevaluated body.
+- **Lambda** — a parameterised, unevaluated body, with copies of the outer
+  variables it uses. It can be stored, passed to any function, returned
+  and called like any other value.
 - **Void** — "nothing happened". Returned by statements with no useful
   result and filtered out of result lists in some contexts.
 - **Error** — a value carrying a message and a source location.
@@ -68,8 +70,13 @@ parent has set. A variable holds a string: setting one to a list is an
 error. Use `join` to make a string, or bind the list with `with`.
 
 Variable references (`$NAME`) resolve at the moment of evaluation, not
-when an enclosing lambda is constructed. A free variable inside a lambda
-body therefore tracks whatever the variable holds at call time.
+when an enclosing lambda is constructed. A `$NAME` inside a lambda body
+therefore tracks whatever the variable holds at call time.
+
+Parameters and `with` names from an outer scope are different. Their
+values are copied into a lambda when it is made, and the lambda can only
+read them. Binding the same name again, inside or outside the lambda,
+does not change the copy.
 
 Reading a variable that is neither set in the shell nor present in the
 environment is an error visible to the program; it does not terminate
@@ -92,6 +99,17 @@ hygienic lexical scoping without an environment.
 Argument arity is checked before substitution; an arity mismatch is an
 error. A trailing `...` parameter collects the remaining arguments into
 a list (variadics).
+
+Every function accepts lambdas as arguments and can call them. A call's
+head may be a variable or a `[...]` expression that holds a lambda, and
+the name of a function or built-in can be used wherever a lambda can. A
+bracket that holds only another `[...]` has that value and does not call
+it; to call a lambda that takes no arguments, bind it with `with` or
+write it as the head.
+
+Each call computes in its own arena. Arguments are passed in as copies
+or as pointers to values that cannot change, the result is copied out to
+the caller, and the arena is destroyed.
 
 
 ## Commands
@@ -578,17 +596,17 @@ The interactive `xsh` binary is itself produced by compiling `selfhost/xsh_inter
 | **Evaluation mechanism** | Parses source into a homoiconic AST and recursively evaluates statements and `[...]` sub-expressions at runtime (`eval_stmt`, `eval_expr`). | Lexes and parses once at compile time, lowers the AST directly to C11 or Rust source, and compiles to a native binary (`clang -O2` or `rustc -O`). |
 | **Lexical binding (`func`, `with`, lambdas)** | Conceptual model is hygienic textual substitution with scope barriers; the self-hosted interpreter realizes this by threading an explicit lexical environment (`env`) and capturing it in first-class closure values. | Compiled directly to native C/Rust local `XVal` variables resolved statically via a compile-time symbol table (`env_lookup`). Zero runtime environment lookup. |
 | **Global variables (`$NAME`, `set`)** | Dynamic process-environment namespace; `$NAME` resolves at evaluation time. | Same: `$NAME` emits a runtime environment lookup (`xsh_getenv_req`), and `set` mutates the process environment. |
-| **Call dispatch & shadowing** | Dynamic lookup on every call: lexical `env` → runtime `fenv` (user `func`/`proc`, able to shadow built-ins and be redefined in the REPL) → built-in → `PATH` external command. | Static lookup at compile time: top-level `func` definitions are collected upfront into a static table and emit direct native calls (`fn_<name>(...)`); known built-ins emit direct runtime calls; unknown heads emit external command execution. No runtime function redefinition. |
+| **Call dispatch & shadowing** | Dynamic lookup on every call: lexical `env` → runtime `fenv` (user `func`/`proc`, able to shadow built-ins and be redefined in the REPL) → built-in → `PATH` external command. | A head that is a local variable or a `[...]` expression is called as a value at run time (`xsh_call_value`). Other heads are looked up at compile time: top-level `func` definitions emit direct native calls and shadow built-ins; known built-ins emit direct runtime calls; unknown heads run an external command. Functions are also registered by name, so a name can be passed as a value. No runtime function redefinition. |
 | **Recursion & stack** | Each recursive call consumes an interpreter evaluation frame. | **Self-tail-call optimization (TCO)**: tail-position self-recursion through `if`/`else`, `with`, and final statements compiles to a native loop (`goto xsh_tco` in C11, `loop { ... continue; }` in Rust) using O(1) stack space. |
-| **Lambdas & higher-order functions** | First-class runtime closures: lambdas can be stored in lists, returned from functions, passed anywhere, and invoked in call head position. | `map`, `filter`, `fold`, and `foreach` with literal lambda blocks (`{ x \| ... }`) are lowered inline into native loops with zero closure allocation. General first-class closures escaping their call site are an interpreter feature rather than an AOT target. |
+| **Lambdas & higher-order functions** | First-class values. An interpreted lambda is a compiled lambda that holds its parameters, body and environment. | First-class values. Each lambda becomes a native function and a closure value holding copies of the outer variables it uses. `map`, `filter` and `fold` call whatever function value they are given. |
 | **Runtime `eval` & REPL** | Full interactive REPL with fish-style autosuggestions, syntax highlighting, history, Tab completion, `try`-guarded line evaluation, and runtime `eval`. | Standalone ahead-of-time executable; no REPL loop unless the compiled program implements one (as `xsh_interp.xsh` does). |
-| **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: per-context arena allocator (`XCtx.arena`) with tail-call live-root compaction (`xsh_tco_live_in` / `xsh_tco_live_out`). **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, and `Rc<Vec<XVal>>` lists for O(1) clones with no arena bookkeeping. |
+| **Memory management** | Inherits the runtime of whichever backend compiled `xsh`. | **C11 backend**: every function and lambda call has its own arena, destroyed when the call returns, with compaction of live values in tail-call loops and `fold`. **Rust backend**: value-passed `XVal::Int(i64)`, `Rc<[u8]>` strings/symbols, `Rc<Vec<XVal>>` lists and `Rc<XClosure>` lambdas for O(1) clones with no arena bookkeeping. |
 | **Error handling (`try`)** | `try { body } { err \| handler }` catches runtime errors as strings; top-level REPL lines are wrapped in `try` so errors never kill the shell. | **C11 backend**: `setjmp`/`longjmp` + `pending_err` unwind to the nearest `try` handler (or `main` exit 1). **Rust backend**: `Result<XVal, String>` with `?` propagation and `match` on `try`. |
-| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust), without the guardian for ordinary external calls. The C runtime's `run` built-in uses `xshguardian`. `pipe` itself is not compiled. |
+| **External commands & `pipe`** | Runs external commands directly via the runtime (`fork`/`execvp` and concurrent POSIX `pipe-exec`); top-level statements inherit stdout/stderr while `[...]` sub-expressions capture `{ exit-code stdout stderr }`. | Same direct OS execution (`fork`/`execvp` in C11, `std::process::Command` in Rust), without the guardian for ordinary external calls. The C runtime's `run` built-in uses `xshguardian`. `pipe` takes lambda and program stages; the Rust backend runs them one after another. |
 | **Boolean `and` / `or`** | Eager (functions built on `nand` in `stdlib.xsh`); both operands always evaluate. | Eager (operands evaluate before boolean combination); use nested `if` when short-circuiting is needed. |
 
-In C-compiled programs, a function passes small values directly and larger immutable values by pointer.
-Each function releases its own arena. When a function returns, it copies only the parts of the return value
+In C-compiled programs, a function or lambda passes small values directly and larger immutable values by pointer.
+Each call releases its own arena. When a call returns, it copies only the parts of the return value
 stored in its arena into the caller's arena. When a tail-call loop resets its arena, it copies only live
 storage that arena owns. A new list or closure retains pointers to values created by its caller.
 
@@ -605,20 +623,15 @@ Each entry was checked by compiling and running a small program on both backends
 
 | Specification | C11 backend | Rust backend |
 |---|---|---|
-| A lambda can be called directly, stored, returned or passed to a function. | Not supported. Only a lambda written directly as the function argument of `map`, `filter` or `fold`, or as the handler of `try`, works. Elsewhere it becomes a list, and calling it fails as an unknown command. | Same as C11. |
-| `map`, `filter` and `fold` accept a function or built-in name. | Not supported: `[fold + 0 {1 2 3}]` fails with `could not find + in PATH`. | Same as C11. |
 | `proc` defines a function. | Not supported: `proc` is run as an external command. | Same as C11. |
 | A `func` inside another body defines the function when it runs. | Ignored. Only top-level definitions are compiled, and they can be called before the line that defines them. | Same as C11. |
 | A later definition replaces an earlier one, including one from the standard library. | The build fails with a duplicate definition error. | Same as C11. |
-| A trailing `...` parameter collects the remaining arguments. | `...` counts as an ordinary parameter, so `{first rest ...}` takes exactly three arguments and nothing is collected. | Same as C11. |
-| Calling a function with the wrong number of arguments is an arity error. | Fails with `could not find NAME in PATH`. | Same as C11. |
 
 **Values and variables**
 
 | Specification | C11 backend | Rust backend |
 |---|---|---|
 | The contents of `{a b c}` are not evaluated. | They are evaluated: `{[+ 1 2] $HOME}` holds `3` and the home directory. | Same as C11. |
-| `typeof` of a lambda is `lambda`. | `list` | `list` |
 | A number keeps its text. | Leading zeros mean octal: `010` prints `8` and `02134` prints `1116`. `-0` prints `0`. | Leading zeros are dropped: `010` prints `10`. `-0` prints `0`. |
 | A bare number may have any size. | One outside the signed 64-bit range fails to build. | Same as C11. |
 | Reading an unset variable is an error that does not end the interpreter. | Raises a catchable error; without `try`, ends the program with exit code 1 and a message. | Gives an empty string and no error. |
@@ -630,7 +643,6 @@ Each entry was checked by compiling and running a small program on both backends
 | Specification | C11 backend | Rust backend |
 |---|---|---|
 | `if` without `else` is an error. | Accepted: a false condition does nothing. | Same as C11. |
-| `[command]` in statement position runs the command. | The captured result is then run as a command, which fails, for example with `could not find {1  } in PATH`. | Same as C11. |
 | Type signatures are checked before a call. | `type` is run as an external command and no signature is checked: `[length 5]` gives `1`. | Same as C11. |
 | `eval` evaluates a tree. | Not supported. | Not supported. |
 | `with` reports too few values. | The compiler itself stops with `lindex: index 1 out of range for list of length 1`. | Same as C11. |
@@ -648,7 +660,7 @@ Each entry was checked by compiling and running a small program on both backends
 
 | Specification | C11 backend | Rust backend |
 |---|---|---|
-| `pipe` | Not supported. The lower-level built-in `pipe-exec` connects external programs only. | Same as C11. |
+| `pipe` stages run at the same time. | Matches. | Stages run one after another, each with its whole input ready. |
 | `prompt`, `help`, `start-eval-server` | Not supported. | Not supported. |
 | `tron`, `troff`, `dron`, `droff`, and `trace`, `debug`, `inform`, `warn`, `errors`, `helpful` | Not supported. | Not supported. |
 | `glob`, `now`, `hostname`, `user`, `dirs`, `clear`, `sleep` | Supported, but `now` honours only the layouts `15:04:05`, `2006` and `2006-01-02`; any other gives the full date and time. | Not built in. `hostname`, `clear` and `sleep` run the system programs, so `sleep` counts seconds instead of milliseconds. The rest fail. |
@@ -656,7 +668,7 @@ Each entry was checked by compiling and running a small program on both backends
 | A bare directory name changes into it. | Matches. | Not supported. |
 | A top-level external program runs on a pseudo-terminal through the guardian. | Runs directly and shares the program's own input and output. | Same as C11. |
 
-The compiler does not load the standard library. `map`, `filter`, `fold`, `reverse`, `range`, `and`, `or` and `not` are built into the compiler. A program that uses any other library function, such as those for dicts and JSON, must include `stdlib.xsh` in its source, without the line `type lines string list`.
+The compiler does not load the standard library. `map`, `filter`, `fold`, `reverse`, `range`, `and`, `or` and `not` are built in. A program that uses any other library function, such as those for dicts and JSON, must include `stdlib.xsh` in its source, without the line `type lines string list`.
 
 Both backends also provide words that this specification does not otherwise define, including `try`, `argv`, `getenv`, `readline`, `writefile`, `ord`, `substr`, `realpath`, `file-exists?`, `exec-cmd`, `try-exec-cmd` and `pipe-exec`. `try { body } { err | handler }` catches a missing external command on the Rust backend but not on the C11 backend.
 

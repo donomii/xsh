@@ -499,7 +499,7 @@ func eval_expr {node env fenv |
 				if [eq k "block"] {
 					with {lp} = { [split_lambda_block v] } {
 						if [eq [lindex lp 0] 1] {
-							list [list "__clos__" [lindex lp 1] [lindex lp 2] env] fenv
+							list [make_closure [lindex lp 1] [lindex lp 2] env] fenv
 						} else {
 							with {elems} = { [flatten_block node] } {
 								eval_list_nodes elems 0 [length elems] env fenv {}
@@ -528,21 +528,14 @@ func eval_stmts {stmts i n env fenv cap last_val |
 	}
 }
 
-func is_closure {v |
-	if [eq [typeof v] "list"] {
-		if [eq [length v] 4] {
-			eq [lindex v 0] "__clos__"
-		} else { return 0 }
-	} else { return 0 }
+# An interpreted lambda is a compiled lambda holding its parameters, its body and copies of the variables around it.
+func make_closure {params body env |
+	return {args fenv | eval_stmts body 0 [length body] [bind_pairs params args 0 [length params] env] fenv 1 ""}
 }
 
-func apply_closure {clos args fenv |
-	with {params body cenv} = { [lindex clos 1] [lindex clos 2] [lindex clos 3] } {
-		with {env2} = { [bind_pairs params args 0 [length params] cenv] } {
-			eval_stmts body 0 [length body] env2 fenv 1 ""
-		}
-	}
-}
+func is_closure {v | eq [typeof v] "lambda" }
+
+func apply_closure {clos args fenv | clos args fenv }
 
 func eval_foreach_loop {vname xs i n body env fenv cap last_val |
 	if [eq i n] {
@@ -590,22 +583,49 @@ func eval_fold_loop {fn acc xs i n fenv |
 	}
 }
 
+func pipe_result {v | if [eq v "__silent__"] { when 0 { id 0 } } else { return v } }
+
+# A pipe stage that calls an interpreted function.
+func pipe_lambda {fn arity fenv |
+	if [eq arity 0] {
+		return {| pipe_result [lindex [apply_val fn {} fenv 1] 0]}
+	} else {
+		return {chunk | pipe_result [lindex [apply_val fn [list chunk] fenv 1] 0]}
+	}
+}
+
+func eval_pipe_stage {node env fenv |
+	with {is_block lp} = { [eq [lindex node 0] "block"] [if [eq [lindex node 0] "block"] { split_lambda_block [lindex node 1] } else { list 0 }] } {
+		if [eq [lindex lp 0] 1] {
+			list [pipe_lambda [make_closure [lindex lp 1] [lindex lp 2] env] [length [lindex lp 1]] fenv] fenv
+		} else {
+			if [eq is_block 1] {
+				with {elems} = { [flatten_block node] } {
+					with {er} = { [eval_list_nodes elems 0 [length elems] env fenv {}] } {
+						list [map {w | if [is_closure w] { pipe_lambda w 1 fenv } else { return w }} [lindex er 0]] [lindex er 1]
+					}
+				}
+			} else {
+				with {er} = { [eval_expr node env fenv] } {
+					with {v} = { [lindex er 0] } {
+						if [or [is_closure v] [lindex [env_get fenv v 0] 0]] {
+							list [pipe_lambda v 1 fenv] [lindex er 1]
+						} else {
+							list [if [eq [typeof v] "list"] { return v } else { list v }] [lindex er 1]
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func eval_pipe_stages {rest i n env fenv acc |
 	if [eq i n] {
 		list [reverse acc] fenv
 	} else {
-		with {stg_node} = { [lindex rest i] } {
-			if [eq [lindex stg_node 0] "block"] {
-				with {elems} = { [flatten_block stg_node] } {
-					with {er} = { [eval_list_nodes elems 0 [length elems] env fenv {}] } {
-						eval_pipe_stages rest [+ i 1] n env [lindex er 1] [cons [lindex er 0] acc]
-					}
-				}
-			} else {
-				with {er} = { [eval_expr stg_node env fenv] } {
-					eval_pipe_stages rest [+ i 1] n env [lindex er 1] [cons [list [lindex er 0]] acc]
-				}
-			}
+		with {er} = { [eval_pipe_stage [lindex rest i] env fenv] } {
+			eval_pipe_stages rest [+ i 1] n env [lindex er 1] [cons [lindex er 0] acc]
 		}
 	}
 }
@@ -749,17 +769,19 @@ func eval_stmt {items env fenv cap |
 					if [or [eq hv "func"] [eq hv "proc"]] {
 						with {fname blk} = { [lindex [lindex rest 0] 1] [lindex rest 1] } {
 							with {lp} = { [split_lambda_block [lindex blk 1]] } {
-								with {clos} = { [list "__clos__" [lindex lp 1] [lindex lp 2] env] } {
+								with {clos} = { [make_closure [lindex lp 1] [lindex lp 2] env] } {
 									list "__silent__" [cons [list fname clos] fenv]
 								}
 							}
 						}
 					} else {
 						if [eq hv "pipe"] {
+							if [empty? rest] { list [pipe] fenv } else {
 							with {pr} = { [eval_pipe_stages rest 0 [length rest] env fenv {}] } {
 								with {res} = { [pipe-exec [lindex pr 0] cap] } {
-									if [eq cap 1] { list res [lindex pr 1] } else { list "__silent__" [lindex pr 1] }
+									if [eq cap 1] { list [lindex res 1] [lindex pr 1] } else { list "__silent__" [lindex pr 1] }
 								}
+							}
 							}
 						} else {
 							if [or [eq hv "return"] [eq hv "id"]] {
@@ -782,6 +804,15 @@ func eval_stmt {items env fenv cap |
 										}
 									}
 								} else {
+									if [eq hv "try"] {
+										with {bs lp} = { [lindex [lindex rest 0] 1] [split_lambda_block [lindex [lindex rest 1] 1]] } {
+											try {
+												eval_stmts bs 0 [length bs] env fenv cap ""
+											} { err |
+												apply_closure [make_closure [lindex lp 1] [lindex lp 2] env] [list err] fenv
+											}
+										}
+									} else {
 									if [eq hv "when"] {
 										with {cr} = { [eval_expr [lindex rest 0] env fenv] } {
 											if [eq [lindex cr 0] 0] {
@@ -831,6 +862,7 @@ func eval_stmt {items env fenv cap |
 							}
 						}
 					}
+					}
 				} else {
 					if [and [eq hk "sub"] [empty? rest]] {
 						eval_expr head env fenv
@@ -868,20 +900,16 @@ func format_list_elems {xs i n acc |
 }
 
 func format_repl_val {v |
-	if [eq [typeof v] "list"] {
-		if [is_closure v] { return "<closure>" } else {
-			format_list_elems v 0 [length v] {}
-		}
-	} else { return v }
+	if [is_closure v] { return "<closure>" } else {
+		if [eq [typeof v] "list"] { format_list_elems v 0 [length v] {} } else { return v }
+	}
 }
 
 func maybe_print_val {v |
 	if [eq [typeof v] "list"] {
-		if [is_closure v] { return "" } else {
-			puts [format_repl_val v]
-		}
+		puts [format_repl_val v]
 	} else {
-		if [eq [typeof v] "void"] { return "" } else {
+		if [or [is_closure v] [eq [typeof v] "void"]] { return "" } else {
 			if [or [eq v "__silent__"] [eq v ""]] { return "" } else {
 				puts v
 			}
