@@ -4,11 +4,11 @@
 
 puts "Starting demo"
 
-puts [ map {x| + x 1} {0 1 2 3 } ]
+puts [join [ map {x| + x 1} {0 1 2 3 } ] " "]
 
 func hello { name |
 	puts "Hello" name
 }
 
 hello "user"
-puts {1 2 3 4}
+puts [join {1 2 3 4} " "]

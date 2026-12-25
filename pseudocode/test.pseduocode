@@ -1,0 +1,5 @@
+Install in a new directory under dist with spaces in its path.
+Run the installed interpreter on the demo and compare its output with the expected lines.
+Compare installed runtime files with the sources.
+Translate the demo with the installed compiler, compile the C and run the result.
+Fail on a mismatch or unsuccessful command.

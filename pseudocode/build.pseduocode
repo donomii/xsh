@@ -1,0 +1,5 @@
+Start in the source directory. Stop on the first error.
+Compile the C seed with CC (default cc).
+Use the seed to translate the compiler to C and compile it.
+Use the new compiler to translate the interpreter to C and compile it.
+Publish both executables in the source directory once both builds succeed.

@@ -137,14 +137,24 @@ or job-control behavior at runtime.
 Darwin and Linux share the Unix SIGINT relay; Linux no longer depends on a
 function that was defined only in the Darwin platform file.
 
-`run-tests.xsh` runs the Go unit suites from any working directory.
-`cross-build.xsh` uses native Go tools with CGO disabled to build the CLI and
-guardian for Windows amd64 and Linux arm64 under `build/<platform>/`. It also
-compiles the Windows guardian test executable without running it. The scripts
-need no arguments, use XSH_SCRIPT_DIR for paths, and stop at the first failed
-command with that command's exit status. Generated cross-build outputs stay out
-of Git. These are compilation checks; running the Windows test executable and
-checking real console interrupts remain separate verification steps.
+## Build and installation
+
+Run `./install.sh` from a fresh checkout with a POSIX shell and a C11 compiler.
+It runs `./build.sh` first. Both scripts work from any directory without an
+installed xsh. Set `CC` to choose a compiler other than `cc`. The build compiles
+`bootstrap/xshc.c`, rebuilds the compiler from `selfhost/xshc.xsh`, then builds
+the interpreter from `selfhost/xsh_interp.xsh`. Both builds must succeed before
+replacing `xshc` and `xsh` in the repository root. A failed command stops the script.
+
+Installation puts both programs in `$HOME/.local/bin` and `stdlib.xsh`,
+`xsh_rt.h` and `xsh_rt.rs` in `$HOME/.local/share/xsh`. Set `PREFIX` to an
+absolute directory to replace `$HOME/.local`. Add its `bin` directory to
+`PATH` to run `xsh path/to/script.xsh` or use the full executable path.
+
+`./run.sh` builds a missing interpreter and opens the shell or runs the supplied
+script in the caller's directory. `./demo.sh` runs `examples/demo.xsh`.
+`./test.sh` or `./run.sh -test` builds and installs under `dist/`, verifies
+the installed runtime files and runs the demo interpreted and compiled.
 
 
 ## Built-in vocabulary

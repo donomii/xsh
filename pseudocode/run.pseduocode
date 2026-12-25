@@ -1,0 +1,3 @@
+For -test, run the installation tests.
+Otherwise build a missing local xsh and start it with the original arguments
+and working directory. With no arguments open the interactive shell.

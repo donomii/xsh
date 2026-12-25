@@ -1,0 +1,5 @@
+Build from source. Stop on failure.
+Use PREFIX or the user's .local directory.
+Install both runtimes and the standard library in share/xsh.
+Install executable xsh and xshc in bin.
+Report their paths and whether bin needs adding to PATH.
