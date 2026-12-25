@@ -5,8 +5,12 @@ root=$PWD
 mkdir -p dist
 prefix=$(mktemp -d "$root/dist/test install.XXXXXX")
 cd "$prefix"
-PREFIX="$prefix" "$root/install.sh"
+mkdir bin
 export PATH="$prefix/bin:$PATH"
+HOME="$prefix" PREFIX='' "$root/install.sh"
+for tool in xsh xshc; do
+	test "$(command -v "$tool")" = "$prefix/bin/$tool"
+done
 
 expected='Starting demo
 1 2 3 4

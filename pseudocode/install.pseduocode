@@ -1,5 +1,5 @@
 Build from source. Stop on failure.
-Use PREFIX or the user's .local directory.
+Use an explicit absolute PREFIX or select a bin directory on PATH under .local, home, /usr/local or /opt/homebrew. Fall back to .local.
 Install both runtimes and the standard library in share/xsh.
 Install executable xsh and xshc in bin.
-Report their paths and whether bin needs adding to PATH.
+Verify both binaries match the build and are executable. Unless PREFIX was supplied, fail if the shell does not resolve both installed commands. Report the installed paths.

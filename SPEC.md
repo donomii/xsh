@@ -146,10 +146,15 @@ installed xsh. Set `CC` to choose a compiler other than `cc`. The build compiles
 the interpreter from `selfhost/xsh_interp.xsh`. Both builds must succeed before
 replacing `xshc` and `xsh` in the repository root. A failed command stops the script.
 
-Installation puts both programs in `$HOME/.local/bin` and `stdlib.xsh`,
-`xsh_rt.h` and `xsh_rt.rs` in `$HOME/.local/share/xsh`. Set `PREFIX` to an
-absolute directory to replace `$HOME/.local`. Add its `bin` directory to
-`PATH` to run `xsh path/to/script.xsh` or use the full executable path.
+`install.sh` looks for a `bin` directory on `PATH` under `$HOME/.local`,
+`$HOME`, `/usr/local` and `/opt/homebrew`, in that order. It can create
+`$HOME/.local/bin`. Other candidates must exist and be writable. If none
+qualify, it installs under `$HOME/.local` and reports the missing path.
+It installs `xsh` and `xshc` in `bin`, and `stdlib.xsh`, `xsh_rt.h` and
+`xsh_rt.rs` in `share/xsh` under the same prefix. It checks both executables
+against the build and fails if the shell cannot find them by name or selects
+another copy. Set `PREFIX` to an absolute directory to install there without
+requiring that directory's `bin` on the current shell's `PATH`.
 
 `./run.sh` builds a missing interpreter and opens the shell or runs the supplied
 script in the caller's directory. `./demo.sh` runs `examples/demo.xsh`.
