@@ -1,0 +1,4 @@
+Export committed HEAD as a versioned source tar.gz archive in website/ without reading uncommitted working-tree edits.
+Extract the exported source into an isolated temporary directory and run the two-stage C11 bootstrap to emit self-hosted xshc.c and xsh.c.
+Compile Universal 2 (arm64 and x86_64) macOS 11+ binaries for xsh and xshc, verify both architectures with lipo, apply and verify ad-hoc code signatures, and bundle bin/, share/xsh/ runtime files and LICENSE into website/xsh-v0.1.1-macos-universal2.tar.gz.
+Print SHA-256 digests and archive sizes, then remove the temporary directory.

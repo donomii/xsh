@@ -1,0 +1,6 @@
+Module website
+
+Publish website/index.html, website/install.sh, website/xsh-v0.1.1-macos-universal2.tar.gz and website/xsh-v0.1.1-source.tar.gz at https://xsh.graubl.com/ and https://graubl.com/xsh/.
+Present xsh as a homoiconic command shell and self-hosted native compiler with downloads directly in the top section, real runnable shell and AOT compiler examples with verified outputs, and an accurate comparison of the xsh interpreter and xshc C11/Rust AOT compiler.
+Copy install command copies a one-line curl command piped to sh; View command discloses the line.
+website/install.sh verifies SHA-256 digests before extraction, installs prebuilt ad-hoc-signed Universal 2 binaries on macOS 11+, bootstraps from the C11 source archive using CC on Linux and BSD, stores the versioned tree under ~/.local/libexec/xsh-0.1.1, links xsh and xshc into ~/.local/bin while backing up distinct pre-existing binaries, configures PATH once if needed, and runs an arithmetic self-check.

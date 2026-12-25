@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xsh — Homoiconic shell and self-hosted native compiler</title>
+<meta name="description" content="Self-hosted command shell and scripting language with no implicit word-splitting or globbing, structured command capture, and ahead-of-time C11 and zero-dependency Rust compilation.">
+<style>
+:root{color-scheme:dark;--bg:#0f1214;--panel:#151a1d;--code:#0a0d0f;--ink:#f2f3ec;--soft:#b2bec0;--amber:#f0c674;--green:#9ef08a;--line:#2a3438;--mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
+header,main,footer{width:min(1200px,92%);margin:auto}
+header,footer,nav,.brand,.dl-links,.head-row{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header,footer,.head-row{justify-content:space-between}
+header{padding:18px 0;border-bottom:1px solid var(--line);font-size:15px}
+footer{padding:24px 0 40px;color:var(--soft);font-size:14px}
+a{color:inherit;text-underline-offset:4px;text-decoration-color:#5d6c70}
+a:hover,summary:hover{color:var(--green);text-decoration-color:currentColor}
+:focus-visible{outline:3px solid var(--amber);outline-offset:4px}
+nav a,.brand{text-decoration:none;font-weight:560}
+.brand{font:760 22px/1 var(--mono);letter-spacing:-.03em;color:var(--green)}
+section{padding:clamp(36px,4.6vw,60px) 0;border-bottom:1px solid var(--line)}
+h1,h2,h3,p,pre,dl,dd{margin:0}
+h1,h2,h3{line-height:1.12;letter-spacing:-.03em}
+h1{font:760 clamp(50px,6vw,80px)/1 var(--mono);margin:10px 0 14px}
+h2{font-size:clamp(23px,2.3vw,31px)}
+h3{font-size:17px;font-family:var(--mono);letter-spacing:-.01em;color:var(--amber)}
+p,dd,td{color:var(--soft)}
+code,pre,kbd,.meta,dt,th{font-family:var(--mono)}
+code{color:var(--ink);font-size:.91em}
+.meta{color:var(--amber);font-size:12.5px;letter-spacing:.07em;font-weight:650;text-transform:uppercase}
+.hero,.two{display:grid;grid-template-columns:1.06fr .94fr;gap:4.5%;align-items:start}
+.hero>*,article,.two>*{min-width:0}
+.lead{color:var(--ink);font-size:clamp(19px,1.75vw,23px);font-weight:620;letter-spacing:-.015em}
+.pitch p{margin-top:14px;max-width:58ch}
+.dl-box{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:clamp(18px,2.3vw,26px)}
+.dl-box h2{font-size:22px}
+.req{font:13px var(--mono);color:var(--soft)}
+button{font:650 14.5px system-ui;cursor:pointer;color:#0e1c12;border:0;border-radius:7px;background:var(--green);display:inline-flex;align-items:center;gap:10px;padding:11px 16px;margin:14px 0 8px}
+button:hover{background:#cbf8be}
+button svg{width:17px;height:17px;overflow:visible;fill:none;stroke:currentColor;stroke-width:1.9;flex-shrink:0}
+summary{cursor:pointer;color:var(--soft);font-size:14px;width:fit-content}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;background:var(--code);border:1px solid var(--line);border-radius:7px;font-size:13.5px;line-height:1.52;color:var(--ink);margin-top:10px}
+#command{user-select:all}
+.dl-links{margin-top:12px;gap:8px 16px;font-size:14.5px;font-weight:600}
+.dl-links a{color:var(--green)}
+.note{font-size:13.5px;margin-top:10px;line-height:1.45}
+.bins{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;margin-top:15px;padding-top:15px;border-top:1px solid var(--line);font-size:14.5px}
+.bins dt{color:var(--green);font-weight:700}
+.two{grid-template-columns:1fr 1fr;margin-top:22px}
+.code-card p{font-size:14.5px;margin-top:6px}
+.out{border-color:#233128;color:#c9e6c4;font-size:13px;margin-top:8px}
+.specs{display:grid;grid-template-columns:repeat(2,1fr);gap:26px 5%;margin-top:22px}
+.specs article p{margin-top:7px;font-size:15px}
+.table-wrap{margin-top:24px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.row{display:grid;grid-template-columns:200px 1fr 1fr;gap:16px;padding:13px 16px;border-top:1px solid var(--line);font-size:14.5px}
+.row:first-child{border-top:0;background:var(--code);font-weight:650}
+.row .col-h{font-family:var(--mono);color:var(--ink);font-size:13.5px}
+.row .aspect{font-family:var(--mono);color:var(--amber);font-size:13.5px;font-weight:600}
+@media(max-width:940px){
+.hero,.two,.specs{grid-template-columns:1fr;gap:28px}
+.row{grid-template-columns:1fr;gap:6px}
+.row.hdr{display:none}
+}
+@media(max-width:600px){
+header,footer,nav{gap:12px;font-size:14px}
+section{padding:30px 0}
+.bins{grid-template-columns:1fr;gap:3px}
+.bins dd{margin-bottom:8px}
+pre{padding:12px;font-size:13px}
+}
+</style>
+</head>
+<body>
+<header>
+<a class="brand" href="#top">xsh</a>
+<nav aria-label="Main"><a href="#download">Download</a><a href="#code">Examples</a><a href="#engines">xsh vs xshc</a><a href="https://graubl.com/">Graubl</a><a href="https://github.com/donomii/xsh">GitHub ↗</a></nav>
+</header>
+<main id="top">
+<section class="hero">
+<div class="pitch">
+<div class="meta">macOS · Linux · BSD · Self-hosted · C11 + Rust backends · GPLv3</div>
+<h1>xsh</h1>
+<p class="lead">Homoiconic command shell and ahead-of-time native compiler.</p>
+<p>Code and data share one tree representation: <code>cmd arg ...</code> runs a statement, <code>[cmd arg ...]</code> reduces a sub-call before its parent runs, <code>{a b c}</code> is an unevaluated list, and <code>{x | body}</code> is a lambda. There is no whitespace word-splitting, <code>*</code> is literal unless you call <code>[glob "*.c"]</code>, and both arms of <code>if cond { ... } else { ... }</code> are required so conditionals always produce a value.</p>
+<p>Both the interactive shell (<code>selfhost/xsh_interp.xsh</code>) and the compiler (<code>selfhost/xshc.xsh</code>) are written in xsh. The repository bootstraps from a single checked-in C11 file (<code>bootstrap/xshc.c</code>) using only <code>/bin/sh</code> and <code>cc</code>, and reaches a byte-identical three-stage self-hosting fixed point on both its C11 and zero-dependency Rust backends.</p>
+</div>
+<div class="dl-box" id="download">
+<div class="head-row"><h2>xsh 0.1.1</h2><span class="req">macOS 11+ Universal 2 · POSIX + C11</span></div>
+<button id="copy" type="button"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></svg><span aria-live="polite">Copy install command</span></button>
+<details id="inspect"><summary>View command</summary><pre><code id="command">curl -fsSL https://xsh.graubl.com/install.sh | sh</code></pre></details>
+<div class="dl-links">
+<a href="xsh-v0.1.1-macos-universal2.tar.gz" download>macOS Universal 2 (571 KB)</a>
+<a href="xsh-v0.1.1-source.tar.gz" download>Source + C11 seed (179 KB)</a>
+<a href="install.sh">install.sh</a>
+</div>
+<p class="note">Verifies SHA-256. On macOS 11+ (<code>arm64</code> &amp; <code>x86_64</code>) it installs the prebuilt binaries; on Linux and BSD it bootstraps from the C11 seed with <code>${CC:-cc}</code> in ~3 seconds. Links <code>xsh</code> and <code>xshc</code> into <code>~/.local/bin</code>. macOS binaries are ad-hoc signed, not notarized (<a href="https://support.apple.com/en-us/102445">Gatekeeper note ↗</a>).</p>
+<dl class="bins">
+<dt>xsh</dt><dd>Interactive shell (<code>~/.xshrc</code>, raw-mode editor, type-aware Tab popup, <code>Ctrl-R</code>, <code>try</code>-guarded REPL) and script runner (<code>326 KB</code> arm64).</dd>
+<dt>xshc</dt><dd>AOT compiler to native binaries via C11 (<code>xshc -o out in.xsh</code>) or zero-Cargo Rust (<code>xshc -rs -o out in.xsh</code>), plus <code>-emit-c</code> and <code>-emit-rs</code>.</dd>
+</dl>
+</div>
+</section>
+
+<section id="code">
+<h2>What it actually looks like</h2>
+<div class="two">
+<div class="code-card">
+<h3>1. Shell, structured capture &amp; built-in JSON</h3>
+<p>Bare commands stream to the terminal; bracketed external commands capture <code>{exit-code stdout stderr}</code>. Lists splice directly into <code>argv</code> without quoting games, and <code>stdlib.xsh</code> ships insertion-ordered dicts plus RFC 8259 JSON.</p>
+<pre><code>#!/usr/bin/env xsh
+cd $XSH_SCRIPT_DIR
+
+with {rev} = { [git rev-parse --short HEAD] } {
+    if [eq [lindex rev 0] 0] {
+        puts "commit:" [trimRight [lindex rev 1]]
+    } else {
+        exit [lindex rev 0]
+    }
+}
+
+with {rt} = { [glob "compiler/runtime/*"] } {
+    pipe { wc -l rt } { tail -n 1 }
+    with {doc} = { [json-decode "{\"engine\":\"xsh\",\"files\":0}"] } {
+        puts [json-encode [dict-set doc "files" [length rt]]]
+    }
+}</code></pre>
+<pre class="out"><code>$ xsh inspect.xsh
+commit: e88c16c
+    5090 total
+{"engine":"xsh","files":2}</code></pre>
+</div>
+
+<div class="code-card">
+<h3>2. Ahead-of-time C11 &amp; Rust compilation</h3>
+<p><code>xshc</code> lowers literal <code>map</code>, <code>filter</code>, <code>fold</code>, and <code>foreach</code> blocks into inline native loops with zero closure allocation, and compiles tail-position self-recursion to an <code>O(1)</code>-stack loop.</p>
+<pre><code>func sum_to {n acc |
+    if [eq n 0] { return acc } else { sum_to [- n 1] [+ acc n] }
+}
+
+with {evens} = { [filter {x | eq [- x [* [/ x 2] 2]] 0} {1 2 3 4 5 6}] } {
+    puts "squares:" [join [map {x | * x x} evens] " "]
+    puts "tco sum:" [sum_to 1000000 0]
+}</code></pre>
+<pre class="out"><code>$ xshc -o sum_c sum.xsh &amp;&amp; ./sum_c        # 88 KB Mach-O binary (clang -O2)
+squares: 4 16 36
+tco sum: 500000500000
+
+$ xshc -rs -o sum_rs sum.xsh &amp;&amp; ./sum_rs  # 567 KB binary (rustc -O, std only)
+squares: 4 16 36
+tco sum: 500000500000</code></pre>
+</div>
+</div>
+</section>
+
+<section id="engines">
+<h2>Interpreter vs. AOT compiler</h2>
+<div class="table-wrap" role="region" aria-label="Comparison of xsh and xshc">
+<div class="row hdr"><span class="col-h">Aspect</span><span class="col-h">xsh (Interpreter / REPL)</span><span class="col-h">xshc (C11 &amp; Rust AOT)</span></div>
+<div class="row"><span class="aspect">Bindings &amp; dispatch</span><span>Lexical closures + dynamic function table (<code>func</code> can shadow built-ins and be redefined live in the REPL) → built-in → <code>PATH</code> executable.</span><span>Compile-time symbol table lowered directly to C/Rust stack locals and direct <code>fn_*</code> calls; unknown heads emit direct OS <code>execvp</code> / <code>Command</code> calls.</span></div>
+<div class="row"><span class="aspect">Recursion &amp; lambdas</span><span>First-class closures (storable in lists, returnable from functions); recursive calls consume an evaluation frame; runtime <code>eval</code> supported.</span><span>Tail-position self-recursion through <code>if</code>/<code>else</code> and <code>with</code> compiles to <code>goto xsh_tco</code> (C11) or <code>loop</code> (Rust) in <code>O(1)</code> stack. Literal HOF lambdas inline; escaping closures are interpreter-only.</span></div>
+<div class="row"><span class="aspect">Memory model</span><span>Runs on whichever backend compiled <code>xsh</code> (C11 arena by default).</span><span><strong>C11:</strong> per-function arena allocator (<code>XCtx.arena</code>) with live-root compaction across tail-call resets. <strong>Rust:</strong> value <code>i64</code> + <code>Rc&lt;[u8]&gt;</code> + <code>Rc&lt;Vec&lt;XVal&gt;&gt;</code>, zero <code>unsafe</code> crates or Cargo.</span></div>
+<div class="row"><span class="aspect">Error handling</span><span><code>try { body } { err | handler }</code> catches errors as strings; top-level REPL lines survive failures without killing the shell.</span><span><strong>C11:</strong> <code>setjmp</code>/<code>longjmp</code> unwinds to the nearest <code>try</code> frame. <strong>Rust:</strong> <code>Result&lt;XVal, String&gt;</code> with <code>?</code> propagation.</span></div>
+</div>
+
+<div class="specs">
+<article>
+<h3>Environment &amp; launcher ergonomics</h3>
+<p>One global variable namespace backed directly by the OS process environment: <code>set PATH ...</code> mutates the environment subprocesses inherit, and <code>$HOME</code> reads it. Running any script sets <code>$XSH_SCRIPT_DIR</code> from <code>realpath</code> of the script (or compiled executable), so launchers start with <code>cd $XSH_SCRIPT_DIR</code> and work from any working directory, including paths with spaces.</p>
+</article>
+<article>
+<h3>Interactive editor &amp; C embedding</h3>
+<p>Raw-mode terminal line editor with fish-style autosuggestions, syntax highlighting, <code>Ctrl-R</code> reverse search, <code>F6</code>–<code>F10</code> macro bindings, and a non-stealing <code>Tab</code> completion popup driven by optional <code>type</code> signatures (<code>file</code>, <code>directory</code>, <code>executable</code>). Also builds as a C shared library exposing <code>XshInit</code>, <code>XshEval</code>, <code>XshLastError</code>, <code>XshFree</code>, and <code>XshClose</code> with no panics across the FFI boundary.</p>
+</article>
+</div>
+</section>
+</main>
+<footer><span>xsh</span><nav><a href="https://graubl.com/">graubl.com</a><a href="https://github.com/donomii/xsh/blob/main/SPEC.md">SPEC.md ↗</a><a href="https://github.com/donomii/xsh/blob/main/selfhost/bootstrap.xsh">3-stage bootstrap ↗</a><a href="https://github.com/donomii/xsh/blob/main/LICENSE">GPL-3.0 ↗</a></nav></footer>
+<script>
+const copy = document.getElementById("copy");
+const command = document.getElementById("command");
+copy.addEventListener("click", async () => {
+    const label = copy.querySelector("span");
+    try {
+        await navigator.clipboard.writeText(command.textContent);
+        label.textContent = "Copied";
+    } catch {
+        document.getElementById("inspect").open = true;
+        window.getSelection().selectAllChildren(command);
+        label.textContent = "Press ⌘C to copy";
+    }
+});
+</script>
+</body>
+</html>

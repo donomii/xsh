@@ -1,0 +1,3 @@
+Run website/install.sh against the local website/ directory in an isolated temporary HOME for the prebuilt macOS Universal 2 archive, then execute a tail-recursive program both interpreted with xsh and ahead-of-time compiled with the symlinked xshc.
+Run website/install.sh a second time in a separate temporary HOME with XSH_FROM_SOURCE=1 to verify the POSIX C11 source-bootstrap path and built-in JSON/dict stdlib execution.
+Remove temporary directories and fail immediately on any non-zero exit status or output mismatch.
